@@ -23,12 +23,16 @@ stored response without moving money again.
 Money is integer pence throughout; the only accepted request form is a
 GBP amount string parsed with integer arithmetic (never binary floats).
 """
+import base64
+import binascii
 import hashlib
 import json
 import re
 import uuid
+from datetime import datetime
 
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from rest_framework.exceptions import APIException
 
 from wallets.db import integrity_constraint_name
@@ -509,3 +513,78 @@ def unfreeze(tenant, wallet_id) -> Wallet:
             wallet.status = Wallet.Status.ACTIVE
             wallet.save(update_fields=["status"])
     return wallet
+
+
+# --- Wallet transaction history ---------------------------------------------
+
+# Assessment requirement: 20 entries per page, newest first.
+HISTORY_PAGE_SIZE = 20
+
+# Stable newest-first ordering: created_at descending with the entry id
+# (unique) as the deterministic tie-break, so entries sharing one
+# timestamp have a fixed page position and cursors never skip or repeat.
+HISTORY_ORDERING = ("-created_at", "-id")
+
+
+def encode_cursor(entry: LedgerEntry) -> str:
+    """Opaque cursor pointing at the last entry of the current page."""
+    payload = json.dumps(
+        [entry.created_at.isoformat(), str(entry.id)], separators=(",", ":")
+    )
+    return base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
+
+
+def decode_cursor(token: str):
+    """Return (created_at, entry_id) for a cursor token, or raise 400.
+
+    Any tampering (bad base64, wrong JSON shape, unparsable timestamp
+    or id) surfaces as invalid_cursor, never as a server error.
+    """
+    try:
+        timestamp_raw, entry_id_raw = json.loads(
+            base64.urlsafe_b64decode(token.encode("ascii"))
+        )
+        created_at = datetime.fromisoformat(timestamp_raw)
+        entry_id = uuid.UUID(str(entry_id_raw))
+    except (ValueError, TypeError, AttributeError, KeyError, binascii.Error):
+        raise MoneyServiceError("invalid_cursor", "The cursor is invalid.")
+    return created_at, entry_id
+
+
+def list_wallet_entries(tenant, wallet_id, cursor_token=None) -> dict:
+    """One page of a wallet's ledger entries, newest first.
+
+    The wallet is resolved through the same tenant-scoped access as
+    every other operation, so cross-tenant history reads 404 exactly
+    like wallet retrieval.
+    """
+    wallet = get_wallet_or_404(tenant, wallet_id)
+    entries = wallet.entries.order_by(*HISTORY_ORDERING)
+    if cursor_token:
+        created_at, entry_id = decode_cursor(cursor_token)
+        entries = entries.filter(
+            Q(created_at__lt=created_at)
+            | Q(created_at=created_at, id__lt=entry_id)
+        )
+    page = list(entries[: HISTORY_PAGE_SIZE + 1])
+    has_next = len(page) > HISTORY_PAGE_SIZE
+    results = page[:HISTORY_PAGE_SIZE]
+    next_cursor = encode_cursor(results[-1]) if (has_next and results) else None
+    return {
+        "results": [
+            {
+                "id": str(entry.id),
+                "transaction_id": str(entry.transaction_id),
+                "type": entry.type,
+                # Signed GBP amount: debits negative, ledger truth.
+                "amount": format_amount(entry.amount),
+                "balance_after": format_amount(entry.balance_after),
+                "reverses_entry_id": (
+                    str(entry.reversal_of_id) if entry.reversal_of_id else None
+                ),
+                "created_at": entry.created_at.isoformat(),
+            }
+            for entry in results
+        ],
+        "next_cursor": next_cursor,
+    }

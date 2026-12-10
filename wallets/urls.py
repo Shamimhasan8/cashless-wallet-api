@@ -36,6 +36,11 @@ urlpatterns = [
         name="wallet-unfreeze",
     ),
     path(
+        "wallets/<uuid:wallet_uuid>/transactions/",
+        views.WalletHistoryView.as_view(),
+        name="wallet-transactions",
+    ),
+    path(
         "transfers/",
         views.TransferCreateView.as_view(),
         name="transfer-create",

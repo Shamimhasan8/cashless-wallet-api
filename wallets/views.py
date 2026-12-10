@@ -228,3 +228,19 @@ class WalletUnfreezeView(TenantScopedViewMixin, APIView):
     def post(self, request, wallet_uuid):
         wallet = services.unfreeze(request.tenant, wallet_uuid)
         return Response(WalletSerializer(wallet).data)
+
+
+class WalletHistoryView(TenantScopedViewMixin, APIView):
+    """Cursor-paginated ledger entries of one wallet, newest first.
+
+    GET /api/v1/wallets/<uuid>/transactions/?cursor=<token>. Pages hold
+    exactly 20 entries ordered newest first; ordering is stable because
+    the unique entry id breaks created_at ties deterministically. The
+    cursor is opaque and tampered values fail with invalid_cursor.
+    """
+
+    def get(self, request, wallet_uuid):
+        payload = services.list_wallet_entries(
+            request.tenant, wallet_uuid, request.query_params.get("cursor")
+        )
+        return Response(payload)
