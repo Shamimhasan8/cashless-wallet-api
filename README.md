@@ -5,12 +5,12 @@ wallets, an immutable append-only ledger, transactional money movement
 (deposits, withdrawals, transfers, deposit reversals), database-enforced
 idempotency, cursor-paginated history, and reconciliation tooling.
 
-**Milestone 3 (final implementation):** all money operations run through
-one transactional service boundary with deterministic row locking,
-wallet freeze/unfreeze, compensating deposit reversals, tenant-scoped
-Idempotency-Key handling, and `manage.py verify_ledger` reconciliation.
-Milestones 1–2 (scaffold, CI, tenant isolation, wallet endpoints) are
-complete and preserved in the commit history.
+All money operations run through one transactional service boundary
+with deterministic row locking, wallet freeze/unfreeze, compensating
+deposit reversals, tenant-scoped Idempotency-Key handling, and
+`manage.py verify_ledger` reconciliation. The build history (scaffold,
+tenant isolation, wallet endpoints, money movement, reconciliation) is
+preserved commit by commit.
 
 ## Setup
 
@@ -74,7 +74,7 @@ python manage.py create_tenant "Example Org"
 Expected output: `manage.py verify_ledger` prints
 `Ledger verification passed: 0 wallet(s), 0 ledger entries, ... no mismatches.`
 on a fresh database and exits 0; any drift is reported to stderr with a
-non-zero exit. The 150-test suite must pass on Python 3.12 with
+non-zero exit. The full test suite must pass on Python 3.12 with
 PostgreSQL 16. Django's test runner creates a separate test database;
 the local database user needs permission to create it.
 `create_tenant` prints the new tenant's UUID for the `X-Tenant-ID` header.
@@ -221,7 +221,7 @@ The four money-movement endpoints additionally require an
 TENANT="<tenant-uuid>"
 BASE="http://127.0.0.1:8000/api/v1"
 
-# Create and retrieve wallets (milestone 2)
+# Create and retrieve wallets
 curl -s "$BASE/wallets/" -H "Content-Type: application/json" \
   -H "X-Tenant-ID: $TENANT" \
   -d '{"owner_name": "Alice", "mobile": "07123456789"}'
@@ -304,18 +304,18 @@ Every error uses one shape:
 
 | HTTP | Code | When |
 | --- | --- | --- |
-| 400 | `validation_failed` | Malformed request body shape (with a `details` object) |
+| 400 | `validation_failed` | Malformed request body shape |
 | 400 | `parse_error` | Malformed JSON body |
 | 400 | `invalid_amount` | Amount is not a GBP string like `"10.00"` (numbers, signs, one/three decimals, whitespace, non-ASCII digits) |
-| 400 | `amount_below_minimum` | Amount under GBP 1.00 |
-| 400 | `withdrawal_limit_exceeded` | Single withdrawal above GBP 5,000.00 |
+| 400 | `invalid_amount` | Amount under GBP 1.00 |
+| 400 | `limit_exceeded` | Single withdrawal above GBP 5,000.00 |
 | 400 | `amount_too_large` | Single operation above GBP 1,000,000.00 |
 | 400 | `wallet_balance_limit_exceeded` | A credit would push the balance above the overflow guard |
 | 400 | `insufficient_funds` | Withdrawal, transfer, or reversal exceeds the wallet's balance |
 | 400 | `wallet_frozen` | Frozen wallet tries to send funds or reverse a deposit |
-| 400 | `self_transfer_not_allowed` | Transfer source equals destination |
+| 400 | `same_wallet_transfer` | Transfer source equals destination |
 | 400 | `invalid_reversal_target` | Reversal of a non-deposit, or of a deposit held by another wallet |
-| 400 | `idempotency_key_required` | Money request without an Idempotency-Key header |
+| 400 | `idempotency_key_missing` | Money request without an Idempotency-Key header |
 | 400 | `idempotency_key_invalid` | Idempotency-Key longer than 255 characters |
 | 400 | `idempotency_key_conflict` | Key reused with a different payload or operation |
 | 400 | `invalid_cursor` | History cursor is malformed or tampered |
@@ -323,7 +323,7 @@ Every error uses one shape:
 | 404 | `not_found` | Nonexistent/cross-tenant wallet or transaction, or unrouted path |
 | 405 | `method_not_allowed` | HTTP method not allowed on the route |
 | 409 | `duplicate_mobile` | Mobile already has a wallet in this tenant |
-| 409 | `transaction_already_reversed` | The deposit has already been reversed |
+| 409 | `already_reversed` | The deposit has already been reversed |
 | 500 | `server_error` | Unhandled server error (no internals leaked) |
 
 The DRF exception handler centralizes formatting; Django-level
@@ -354,7 +354,7 @@ serialize on the unique index: the loser's INSERT blocks until the
 winner commits, then fails with a constraint violation, and the service
 replays the winner's stored response without moving money again. The
 same pattern translates the reversal uniqueness violation into a clean
-`409 transaction_already_reversed`.
+`409 already_reversed`.
 
 `manage.py verify_ledger` recomputes every wallet's balance from its
 ledger entries, checks each entry's `balance_after` against the running
@@ -404,7 +404,7 @@ non-zero on drift; it never repairs data.
   Reversing a spent deposit fails with `insufficient_funds` if the
   remaining balance is lower than the deposit — balances never go
   negative. Duplicate reversals (sequential or concurrent) fail with
-  `409 transaction_already_reversed`; the database UNIQUE on
+  `409 already_reversed`; the database UNIQUE on
   `reversal_of` guarantees this even if an application check were
   bypassed.
 - **History:** 20 ledger entries per page, newest first, cursor-based;
@@ -472,6 +472,26 @@ Genuine AI mistakes caught and fixed during milestone-3 development:
   rejections were the documented spent-deposit rule working correctly,
   and the tests were corrected (this mistake was in the AI-authored
   tests, not the service).
+
+Genuine AI mistakes caught and fixed during the final pre-submission
+audit (all reproduced with regression tests before the fix):
+
+- Idempotency request fingerprints hashed only the operation and body,
+  not the target wallet (or transaction) UUIDs from the URL: the same
+  key could replay a response against a different wallet, and a replay
+  could return a foreign-tenant wallet's stored response before any
+  ownership check. Fingerprints now bind the operation, the normalized
+  target resource UUIDs, and the canonical payload; target ownership is
+  verified before any replay.
+- Five error codes drifted from the assessment's required names
+  (`amount_below_minimum`, `withdrawal_limit_exceeded`,
+  `self_transfer_not_allowed`, `transaction_already_reversed`,
+  `idempotency_key_required`); all were replaced with the exact
+  required codes. Serializer validation additionally attached a
+  `details` field the contract does not allow; removed.
+- An oversized digit string (for example thousands of digits) passed
+  the amount regex and then crashed Python's `int()` conversion limit,
+  producing a 500. Input length is now bounded before conversion.
 
 The candidate must independently author the required edge-case test
 (`test_my_edge_case`) and its explanatory comment; it is intentionally
