@@ -1,7 +1,8 @@
-# Continuous integration for the milestone-1 scaffold. Mirrors the
-# verification flow documented in README.md: install pinned
-# dependencies, run Django system checks, migrate the database and
-# execute the environment smoke tests against PostgreSQL 16.
+# Continuous integration. Mirrors the verification flow documented in
+# README.md: install pinned dependencies, run Django system checks,
+# detect migration drift, migrate the database, verify the connection,
+# run the ledger reconciliation command, and execute the full test
+# suite against PostgreSQL 16.
 
 name: CI
 
@@ -71,6 +72,9 @@ jobs:
           print(connection.vendor); c = connection.cursor();
           c.execute('SELECT current_database()'); print(c.fetchone()[0]);
           c.close()"
+
+      - name: Verify ledger reconciliation command
+        run: python manage.py verify_ledger
 
       - name: Environment smoke tests
         run: python manage.py test --verbosity 2
