@@ -18,9 +18,15 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from wallets.api import TenantScopedViewMixin
+from wallets.db import integrity_constraint_name
 from wallets.errors import error_payload
 from wallets.models import Wallet
 from wallets.serializers import WalletSerializer
+
+# The only integrity violation wallet creation can legitimately hit.
+# Anything else must surface as a server error, never masquerade as a
+# duplicate-mobile response.
+WALLET_UNIQUE_MOBILE_CONSTRAINT = "wallet_unique_mobile_per_tenant"
 
 
 class WalletListCreateView(TenantScopedViewMixin, APIView):
@@ -31,10 +37,15 @@ class WalletListCreateView(TenantScopedViewMixin, APIView):
         serializer.is_valid(raise_exception=True)
         try:
             wallet = serializer.save(tenant=request.tenant)
-        except IntegrityError:
-            # Concurrent duplicate (tenant, mobile) insert lost the race
-            # against the composite UNIQUE constraint. Translate to the
-            # documented error without exposing database internals.
+        except IntegrityError as exc:
+            # Only the composite UNIQUE (tenant, mobile) constraint maps
+            # to 409 duplicate_mobile. A broad except here would disguise
+            # unrelated violations (FK, CHECK, data-length errors) as a
+            # friendly duplicate response; instead they are re-raised and
+            # the central exception handler renders a 500 that leaks no
+            # internals.
+            if integrity_constraint_name(exc) != WALLET_UNIQUE_MOBILE_CONSTRAINT:
+                raise
             return Response(
                 {
                     "error": error_payload(
