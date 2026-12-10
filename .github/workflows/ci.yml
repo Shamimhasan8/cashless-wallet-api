@@ -58,6 +58,9 @@ jobs:
       - name: Django system checks
         run: python manage.py check
 
+      - name: Detect migration drift
+        run: python manage.py makemigrations --check --dry-run
+
       - name: Migrate database
         run: python manage.py migrate --noinput
 
