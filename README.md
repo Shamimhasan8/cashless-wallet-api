@@ -317,7 +317,7 @@ Every error uses one shape:
 | 400 | `invalid_reversal_target` | Reversal of a non-deposit, or of a deposit held by another wallet |
 | 400 | `idempotency_key_missing` | Money request without an Idempotency-Key header |
 | 400 | `idempotency_key_invalid` | Idempotency-Key longer than 255 characters |
-| 400 | `idempotency_key_conflict` | Key reused with a different payload or operation |
+| 409 | `idempotency_key_conflict` | Key reused with a different payload or operation |
 | 400 | `invalid_cursor` | History cursor is malformed or tampered |
 | 401 | `tenant_invalid` | Missing, malformed, or unknown `X-Tenant-ID` |
 | 404 | `not_found` | Nonexistent/cross-tenant wallet or transaction, or unrouted path |
@@ -385,7 +385,7 @@ non-zero on drift; it never repairs data.
 - **Idempotency semantics:** the `Idempotency-Key` header is required
   for deposit, withdrawal, transfer, and reversal. Keys are scoped per
   tenant, so two tenants may use the same key independently. A key
-  reused with a different payload or operation returns `400
+  reused with a different payload or operation returns `409
   idempotency_key_conflict` (never a replay). Unsuccessful operations
   do not persist their claim, so the same key may be retried safely
   after a failure. Successful responses are stored and replayed
