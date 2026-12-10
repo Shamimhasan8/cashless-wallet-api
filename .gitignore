@@ -1,0 +1,22 @@
+# Python and tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local artifacts
+*.log
+*.sqlite3
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
