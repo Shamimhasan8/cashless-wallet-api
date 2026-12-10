@@ -26,7 +26,12 @@ TENANT_INVALID_MESSAGE = "A valid tenant ID is required."
 
 
 class TenantResolutionError(Exception):
-    """Raised when X-Tenant-ID is missing, malformed, or unknown."""
+    """Raised when X-Tenant-ID is missing, malformed, or unknown.
+
+    The middleware converts this to the 401 tenant_invalid response
+    instead of letting it propagate: middleware exceptions never reach
+    DRF's exception handler.
+    """
 
     def __init__(self):
         super().__init__(TENANT_INVALID_MESSAGE)
@@ -44,17 +49,17 @@ class TenantResolutionMiddleware:
     def __call__(self, request):
         header = request.headers.get(TENANT_HEADER)
         if header is None:
-            raise TenantResolutionError()
+            return TenantResolutionError().response
         try:
             tenant_id = uuid.UUID(header)
         except (ValueError, AttributeError, TypeError):
-            raise TenantResolutionError()
+            return TenantResolutionError().response
         try:
             tenant = Tenant.objects.get(id=tenant_id)
         except Tenant.DoesNotExist:
-            raise TenantResolutionError()
-        except (OperationalError, ProgrammingError) as error:
+            return TenantResolutionError().response
+        except (OperationalError, ProgrammingError):
             # Startup/migration race in dev; never leak database internals.
-            raise TenantResolutionError() from error
+            return TenantResolutionError().response
         request.tenant = tenant
         return self.get_response(request)

@@ -8,13 +8,22 @@ The DRF exception handler in api.py maps framework and Django
 exceptions onto this shape; api_error() builds responses directly.
 Nothing leaks stack traces, SQL, or database error text.
 """
-from rest_framework.response import Response
-from rest_framework.status import HTTP_400_BAD_REQUEST
+from django.http import JsonResponse
+
+# Standard HTTP status for a client-created conflict (duplicate resource).
+HTTP_409_CONFLICT = 409
 
 
-def api_error(status: int, error: dict) -> Response:
-    """Build an error response in the required contract shape."""
-    return Response({"error": error}, status=status)
+def api_error(status: int, error: dict) -> JsonResponse:
+    """Build an error response in the required contract shape.
+
+    JsonResponse (not DRF's Response) so middleware-level returns are
+    rendered immediately: DRF Response objects are lazy
+    SimpleTemplateResponses that blow up as ContentNotRenderedError when
+    a plain Django middleware (CommonMiddleware) reads response.content
+    on its way out.
+    """
+    return JsonResponse({"error": error}, status=status)
 
 
 def error_payload(code: str, message: str) -> dict:
