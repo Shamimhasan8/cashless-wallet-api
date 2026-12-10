@@ -11,9 +11,8 @@ from rest_framework import status
 from rest_framework.exceptions import APIException
 from rest_framework.response import Response
 from rest_framework.views import exception_handler as drf_exception_handler
-from wallets.errors import error_payload
+from wallets.errors import MoneyServiceError, error_payload
 from wallets.models import Wallet
-from wallets.services import MoneyServiceError
 from wallets.tenancy import TenantResolutionError
 
 # Framework exceptions mapped onto stable error codes. Codes beyond the
@@ -71,15 +70,10 @@ def wallet_api_exception_handler(exc, context):
     )
     detail = exc.detail
     if isinstance(detail, (dict, list)):
-        # Field-level validation errors: contract plus a details object.
+        # Field-level validation errors keep the exact two-field error
+        # contract; the required structure has no additional fields.
         return Response(
-            {
-                "error": {
-                    "code": VALIDATION_CODE,
-                    "message": VALIDATION_MESSAGE,
-                    "details": detail,
-                }
-            },
+            {"error": error_payload(VALIDATION_CODE, VALIDATION_MESSAGE)},
             status=exc.status_code,
         )
     # Some mapped messages differ from DRF's default detail text.

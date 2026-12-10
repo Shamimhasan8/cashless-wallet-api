@@ -31,7 +31,7 @@ from rest_framework.views import APIView
 from wallets import services
 from wallets.api import TenantScopedViewMixin
 from wallets.db import integrity_constraint_name
-from wallets.errors import error_payload
+from wallets.errors import MoneyServiceError, error_payload
 from wallets.models import Wallet
 from wallets.serializers import (
     MoneyAmountSerializer,
@@ -39,7 +39,6 @@ from wallets.serializers import (
     TransferSerializer,
     WalletSerializer,
 )
-from wallets.services import MoneyServiceError
 
 # The only integrity violation wallet creation can legitimately hit.
 # Anything else must surface as a server error, never masquerade as a
@@ -130,7 +129,7 @@ class MoneyEndpointMixin(TenantScopedViewMixin):
         key = request.headers.get(IDEMPOTENCY_KEY_HEADER)
         if key is None or not key.strip():
             raise MoneyServiceError(
-                "idempotency_key_required",
+                "idempotency_key_missing",
                 "The Idempotency-Key header is required for money operations.",
             )
         if len(key) > MAX_IDEMPOTENCY_KEY_LENGTH:

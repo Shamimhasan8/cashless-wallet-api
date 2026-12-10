@@ -93,7 +93,7 @@ class AmountParsingTests(ServiceTestCase):
             with self.subTest(amount=amount):
                 with self.assertRaises(MoneyServiceError) as caught:
                     self.call(deposit, self.tenant, self.wallet.id, amount)
-                self.assertEqual(caught.exception.code, "amount_below_minimum")
+                self.assertEqual(caught.exception.code, "invalid_amount")
 
     def test_minimum_amount_accepted(self):
         status, body = self.call(deposit, self.tenant, self.wallet.id, "1.00")
@@ -110,7 +110,7 @@ class AmountParsingTests(ServiceTestCase):
         self.assertEqual(status, 201)
         self.assertError(
             lambda: self.call(withdraw, self.tenant, self.wallet.id, "5000.01"),
-            "withdrawal_limit_exceeded",
+            "limit_exceeded",
         )
 
     def test_operation_amount_overflow_guard(self):
@@ -118,13 +118,13 @@ class AmountParsingTests(ServiceTestCase):
             lambda: self.call(
                 deposit, self.tenant, self.wallet.id, "1000000.01"
             ),
-            "amount_too_large",
+            "limit_exceeded",
         )
         # A hugely overlong digit string parses to a big integer but must
         # still be rejected by the limit, never overflow anything.
         self.assertError(
             lambda: self.call(deposit, self.tenant, self.wallet.id, "9" * 30),
-            "amount_too_large",
+            "limit_exceeded",
         )
 
 
@@ -253,7 +253,7 @@ class TransferServiceTests(ServiceTestCase):
             lambda: self.call(
                 transfer, self.tenant, self.wallet.id, self.wallet.id, "10.00"
             ),
-            "self_transfer_not_allowed",
+            "same_wallet_transfer",
         )
         self.assertEqual(LedgerEntry.objects.count(), 0)
 
@@ -383,7 +383,7 @@ class ReversalServiceTests(ServiceTestCase):
             lambda: self.call(
                 reverse_deposit, self.tenant, self.wallet.id, original["id"]
             ),
-            "transaction_already_reversed", 409,
+            "already_reversed", 409,
         )
 
     def test_reversal_of_spent_deposit_rejected(self):

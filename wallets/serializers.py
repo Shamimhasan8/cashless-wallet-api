@@ -14,6 +14,7 @@ import re
 
 from rest_framework import serializers
 
+from wallets.errors import MoneyServiceError
 from wallets.models import Wallet
 
 # Exactly 11 ASCII digits beginning with 07.
@@ -71,13 +72,30 @@ class StrictAmountField(serializers.CharField):
     DRF's CharField coerces numeric input to strings (10.5 -> "10.5",
     10 -> "10"). For money that leniency would blur the input contract:
     a JSON float is never an acceptable amount form, so non-string
-    input is rejected here and never reaches the money service.
+    input is rejected here with the assessment's invalid_amount code
+    and never reaches the money service.
     """
 
     def to_internal_value(self, data):
         if not isinstance(data, str):
-            self.fail("invalid")
+            raise MoneyServiceError(
+                "invalid_amount", 'Amount must be a GBP string such as "25.00".'
+            )
         return super().to_internal_value(data)
+
+
+def require_amount(attrs):
+    """Serializer-level check: the amount key must be present.
+
+    A missing amount is an invalid monetary amount, so it uses the
+    same invalid_amount code as malformed values instead of a generic
+    field error.
+    """
+    if not attrs.get("amount"):
+        raise MoneyServiceError(
+            "invalid_amount", 'Amount is required as a GBP string such as "25.00".'
+        )
+    return attrs
 
 
 class MoneyAmountSerializer(serializers.Serializer):
@@ -85,10 +103,16 @@ class MoneyAmountSerializer(serializers.Serializer):
 
     The amount must be a GBP amount string; format and limit checks run
     in the money service so each violation maps to its own documented
-    error code instead of a generic field error.
+    error code instead of a generic field error. Missing and mistyped
+    amounts map to invalid_amount rather than a generic validation
+    error, per the assessment's error-code contract.
     """
 
-    amount = StrictAmountField(trim_whitespace=False)
+    amount = StrictAmountField(required=False, allow_blank=True,
+                               trim_whitespace=False)
+
+    def validate(self, attrs):
+        return require_amount(attrs)
 
 
 class TransferSerializer(serializers.Serializer):
@@ -96,7 +120,11 @@ class TransferSerializer(serializers.Serializer):
 
     source_wallet_id = serializers.UUIDField()
     destination_wallet_id = serializers.UUIDField()
-    amount = StrictAmountField(trim_whitespace=False)
+    amount = StrictAmountField(required=False, allow_blank=True,
+                               trim_whitespace=False)
+
+    def validate(self, attrs):
+        return require_amount(attrs)
 
 
 class ReversalSerializer(serializers.Serializer):

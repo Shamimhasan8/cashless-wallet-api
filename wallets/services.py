@@ -46,9 +46,9 @@ from datetime import datetime
 
 from django.db import IntegrityError, transaction
 from django.db.models import Q
-from rest_framework.exceptions import APIException
 
 from wallets.db import integrity_constraint_name
+from wallets.errors import MoneyServiceError
 from wallets.models import IdempotencyRecord, LedgerEntry, Tenant, Wallet, WalletTransaction
 from wallets.serializers import format_amount
 
@@ -77,22 +77,6 @@ AMOUNT_PATTERN = re.compile(r"[0-9]+(\.[0-9]{2})?")
 # API errors (see wallets.db.integrity_constraint_name).
 IDEMPOTENCY_UNIQUE_CONSTRAINT = "idempotency_record_unique_tenant_key"
 REVERSAL_UNIQUE_CONSTRAINT = "ledger_entries_reversal_of_id_key"
-
-
-class MoneyServiceError(APIException):
-    """A money-domain failure rendered as {"error": {code, message}}.
-
-    Raised by services and translated centrally by the DRF exception
-    handler in wallets.api, so views never format errors themselves.
-    """
-
-    status_code = 400
-
-    def __init__(self, code: str, message: str, status_code: int = 400):
-        self.code = code
-        super().__init__(message)
-        if status_code != self.status_code:
-            self.status_code = status_code
 
 
 # --- Request hashing ------------------------------------------------------
@@ -157,16 +141,16 @@ def validate_amount(amount_pence: int, *, is_withdrawal: bool) -> None:
     """Enforce the documented monetary limits on integer pence."""
     if amount_pence < MIN_AMOUNT_PENCE:
         raise MoneyServiceError(
-            "amount_below_minimum", "The minimum amount is GBP 1.00."
+            "invalid_amount", "The minimum amount is GBP 1.00."
         )
     if is_withdrawal and amount_pence > MAX_WITHDRAWAL_PENCE:
         raise MoneyServiceError(
-            "withdrawal_limit_exceeded",
+            "limit_exceeded",
             "A single withdrawal cannot exceed GBP 5,000.00.",
         )
     if amount_pence > MAX_TRANSACTION_PENCE:
         raise MoneyServiceError(
-            "amount_too_large",
+            "limit_exceeded",
             "A single operation cannot exceed GBP 1,000,000.00.",
         )
 
@@ -309,7 +293,7 @@ def run_money_operation(operation, tenant, idempotency_key, request_hash, action
             # Two concurrent reversals of the same deposit slipped past
             # the application check: the database still allows only one.
             raise MoneyServiceError(
-                "transaction_already_reversed",
+                "already_reversed",
                 "That deposit has already been reversed.",
                 409,
             )
@@ -469,7 +453,7 @@ def transfer(
     def action():
         if source_key == destination_key:
             raise MoneyServiceError(
-                "self_transfer_not_allowed",
+                "same_wallet_transfer",
                 "Source and destination wallets must be different.",
             )
         locked = lock_wallets(tenant, [source_key, destination_key])
@@ -553,7 +537,7 @@ def reverse_deposit(tenant, wallet_id, transaction_id, idempotency_key):
             )
         if LedgerEntry.objects.filter(reversal_of=original_entry).exists():
             raise MoneyServiceError(
-                "transaction_already_reversed",
+                "already_reversed",
                 "That deposit has already been reversed.",
                 409,
             )

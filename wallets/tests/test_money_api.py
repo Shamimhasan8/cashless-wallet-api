@@ -107,7 +107,7 @@ class DepositAPITests(MoneyAPITestCase):
             response.json(),
             {
                 "error": {
-                    "code": "idempotency_key_required",
+                    "code": "idempotency_key_missing",
                     "message": (
                         "The Idempotency-Key header is required for money "
                         "operations."
@@ -124,7 +124,7 @@ class DepositAPITests(MoneyAPITestCase):
     def test_deposit_amount_must_be_string_400(self):
         response = self.deposit(self.wallet, amount=10.5)
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.json()["error"]["code"], "validation_failed")
+        self.assertEqual(response.json()["error"]["code"], "invalid_amount")
 
     def test_deposit_malformed_amount_400(self):
         for bad in ("10.5", "ten", "-1.00", " 10.00"):
@@ -406,7 +406,7 @@ class WithdrawalAPITests(MoneyAPITestCase):
             response.json(),
             {
                 "error": {
-                    "code": "withdrawal_limit_exceeded",
+                    "code": "limit_exceeded",
                     "message": "A single withdrawal cannot exceed GBP 5,000.00.",
                 }
             },
@@ -457,7 +457,7 @@ class TransferAPITests(MoneyAPITestCase):
             response.json(),
             {
                 "error": {
-                    "code": "self_transfer_not_allowed",
+                    "code": "same_wallet_transfer",
                     "message": "Source and destination wallets must be different.",
                 }
             },
@@ -541,7 +541,7 @@ class ReversalAPITests(MoneyAPITestCase):
             second.json(),
             {
                 "error": {
-                    "code": "transaction_already_reversed",
+                    "code": "already_reversed",
                     "message": "That deposit has already been reversed.",
                 }
             },
@@ -676,3 +676,83 @@ class RoutingErrorContractTests(MoneyAPITestCase):
         )
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.json()["error"]["code"], "tenant_invalid")
+
+    def test_missing_amount_returns_invalid_amount(self):
+        response = self.client.post(
+            f"/api/v1/wallets/{self.wallet.id}/deposits/",
+            {},
+            format="json",
+            **self.auth(), **self.key("missing-amount"),
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json(),
+            {
+                "error": {
+                    "code": "invalid_amount",
+                    "message": "Amount is required as a GBP string such as \"25.00\".",
+                }
+            },
+        )
+        # The transfer endpoint shares the same rule.
+        transfer = self.client.post(
+            "/api/v1/transfers/",
+            {
+                "source_wallet_id": str(self.wallet.id),
+                "destination_wallet_id": str(self.counterparty.id),
+            },
+            format="json",
+            **self.auth(), **self.key("missing-amount-tr"),
+        )
+        self.assertEqual(transfer.status_code, 400)
+        self.assertEqual(
+            transfer.json()["error"]["code"], "invalid_amount"
+        )
+
+    def test_empty_amount_returns_invalid_amount(self):
+        response = self.deposit(self.wallet, amount="", key="empty-amount")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"]["code"], "invalid_amount")
+
+    def test_validation_errors_use_exact_two_field_contract(self):
+        """Serializer validation failures carry exactly code and message
+        - no extra details field."""
+        response = self.client.post(
+            "/api/v1/wallets/",
+            {"owner_name": "Alice", "mobile": "123"},
+            format="json",
+            **self.auth(),
+        )
+        self.assertEqual(response.status_code, 400)
+        body = response.json()
+        self.assertEqual(set(body), {"error"})
+        self.assertEqual(set(body["error"]), {"code", "message"})
+        self.assertEqual(body["error"]["code"], "validation_failed")
+
+    def test_database_outage_returns_503_not_401(self):
+        """A real PostgreSQL failure is an infrastructure error, never a
+        tenant-invalid response."""
+        from unittest import mock
+
+        from django.db import OperationalError
+
+        with mock.patch.object(
+            Tenant.objects,
+            "get",
+            side_effect=OperationalError("connection refused"),
+        ):
+            response = self.client.get(
+                f"/api/v1/wallets/{self.wallet.id}/", **self.auth()
+            )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.json(),
+            {
+                "error": {
+                    "code": "service_unavailable",
+                    "message": "The service is temporarily unavailable.",
+                }
+            },
+        )
+        # No database internals leak into the response.
+        self.assertNotIn(b"connection", response.content.lower())

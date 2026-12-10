@@ -24,6 +24,10 @@ TENANT_HEADER = "X-Tenant-ID"
 TENANT_INVALID_CODE = "tenant_invalid"
 TENANT_INVALID_MESSAGE = "A valid tenant ID is required."
 
+# A database outage is an infrastructure failure, not a caller problem.
+SERVICE_UNAVAILABLE_CODE = "service_unavailable"
+SERVICE_UNAVAILABLE_MESSAGE = "The service is temporarily unavailable."
+
 
 class TenantResolutionError(Exception):
     """Raised when X-Tenant-ID is missing, malformed, or unknown.
@@ -59,7 +63,14 @@ class TenantResolutionMiddleware:
         except Tenant.DoesNotExist:
             return TenantResolutionError().response
         except (OperationalError, ProgrammingError):
-            # Startup/migration race in dev; never leak database internals.
-            return TenantResolutionError().response
+            # A real database outage must not masquerade as an invalid
+            # tenant: report a service error without leaking connection
+            # details or database internals.
+            return api_error(
+                503,
+                error_payload(
+                    SERVICE_UNAVAILABLE_CODE, SERVICE_UNAVAILABLE_MESSAGE
+                ),
+            )
         request.tenant = tenant
         return self.get_response(request)
