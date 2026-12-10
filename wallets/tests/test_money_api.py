@@ -14,7 +14,13 @@ from django.test import TestCase
 
 from rest_framework.test import APIClient
 
-from wallets.models import LedgerEntry, Tenant, Wallet, WalletTransaction
+from wallets.models import (
+    IdempotencyRecord,
+    LedgerEntry,
+    Tenant,
+    Wallet,
+    WalletTransaction,
+)
 
 VALID_MOBILE = "07123456789"
 OTHER_MOBILE = "07987654321"
@@ -176,6 +182,49 @@ class DepositAPITests(MoneyAPITestCase):
                 }
             },
         )
+
+
+class OversizedAmountAPITests(MoneyAPITestCase):
+    """Extremely long amount strings must fail as client errors (400
+    invalid_amount), never as unexpected HTTP 500s."""
+
+    def test_oversized_amount_string_rejected_not_500(self):
+        huge = "9" * 5000
+        endpoints = (
+            f"/api/v1/wallets/{self.wallet.id}/deposits/",
+            f"/api/v1/wallets/{self.wallet.id}/withdrawals/",
+        )
+        for index, url in enumerate(endpoints):
+            with self.subTest(endpoint=url):
+                response = self.client.post(
+                    url,
+                    {"amount": huge},
+                    format="json",
+                    **self.auth(), **self.key(f"oversized-{index}"),
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(
+                    response.json()["error"]["code"], "invalid_amount"
+                )
+        transfer = self.client.post(
+            "/api/v1/transfers/",
+            {
+                "source_wallet_id": str(self.wallet.id),
+                "destination_wallet_id": str(self.counterparty.id),
+                "amount": huge,
+            },
+            format="json",
+            **self.auth(), **self.key("oversized-transfer"),
+        )
+        self.assertEqual(transfer.status_code, 400)
+        self.assertEqual(
+            transfer.json()["error"]["code"], "invalid_amount"
+        )
+        # No money moved and no idempotency key was consumed.
+        self.assertEqual(LedgerEntry.objects.count(), 0)
+        self.assertEqual(IdempotencyRecord.objects.count(), 0)
+        self.wallet.refresh_from_db()
+        self.assertEqual(self.wallet.balance, 0)
 
 
 class IdempotencyIdentityAPITests(MoneyAPITestCase):

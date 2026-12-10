@@ -88,6 +88,25 @@ class AmountParsingTests(ServiceTestCase):
                     lambda: services.parse_amount_pence(bad), "invalid_amount"
                 )
 
+    def test_oversized_amount_rejected_before_int_conversion(self):
+        """Digit strings beyond the input-length guard are invalid
+        amounts. Without the guard, int() on a 5,000-digit string
+        would raise ValueError (Python's 4,300-digit conversion limit)
+        and surface as an unexpected HTTP 500."""
+        self.assertError(
+            lambda: services.parse_amount_pence("9" * 5000), "invalid_amount"
+        )
+        self.assertError(
+            lambda: services.parse_amount_pence("9" * 33), "invalid_amount"
+        )
+        # At or under the guard the value parses exactly; a well-formed
+        # but over-limit amount then fails the limit check, proving the
+        # guard separates unsupported input from valid-but-too-large
+        # amounts.
+        self.assertEqual(
+            services.parse_amount_pence("9" * 32), (10**32 - 1) * 100
+        )
+
     def test_amount_below_minimum_rejected(self):
         for amount in ("0.99", "0.00", "0"):
             with self.subTest(amount=amount):

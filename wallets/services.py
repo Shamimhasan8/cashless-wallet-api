@@ -73,6 +73,14 @@ MAX_BALANCE_PENCE = 100_000_000_000_000
 # accepts Unicode digits too. ASCII-only keeps the input domain exact.
 AMOUNT_PATTERN = re.compile(r"[0-9]+(\.[0-9]{2})?")
 
+# Any longer ASCII digit string lies far beyond every supported bound
+# (the GBP 1,000,000.00 guard needs nine characters) and cannot be a
+# meaningful amount. Rejecting by length before the integer conversion
+# also keeps Python's 4,300-digit int() conversion limit - whose
+# ValueError would otherwise surface as an unexpected HTTP 500 -
+# permanently out of the request path.
+MAX_AMOUNT_INPUT_LENGTH = 32
+
 # Database constraint names used to translate race losers onto exact
 # API errors (see wallets.db.integrity_constraint_name).
 IDEMPOTENCY_UNIQUE_CONSTRAINT = "idempotency_record_unique_tenant_key"
@@ -127,6 +135,13 @@ def parse_amount_pence(raw) -> int:
         raise MoneyServiceError(
             "invalid_amount",
             'Amount must be a GBP string such as "25.00".',
+        )
+    if len(raw) > MAX_AMOUNT_INPUT_LENGTH:
+        # Unsupported input size, rejected before the int() conversion
+        # could trip Python's digit-string limit and raise a 500.
+        raise MoneyServiceError(
+            "invalid_amount",
+            "Amount is outside the supported range.",
         )
     if not AMOUNT_PATTERN.fullmatch(raw):
         raise MoneyServiceError(
