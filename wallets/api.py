@@ -13,6 +13,7 @@ from rest_framework.response import Response
 from rest_framework.views import exception_handler as drf_exception_handler
 from wallets.errors import error_payload
 from wallets.models import Wallet
+from wallets.services import MoneyServiceError
 from wallets.tenancy import TenantResolutionError
 
 # Framework exceptions mapped onto stable error codes. Codes beyond the
@@ -38,6 +39,13 @@ def wallet_api_exception_handler(exc, context):
     """Render every API exception in the required error contract."""
     if isinstance(exc, TenantResolutionError):
         return exc.response
+
+    if isinstance(exc, MoneyServiceError):
+        # Money-domain failures carry their own code and message.
+        return Response(
+            {"error": error_payload(exc.code, str(exc.detail))},
+            status=exc.status_code,
+        )
 
     response = drf_exception_handler(exc, context)
     if response is None:
