@@ -18,6 +18,7 @@ Money endpoints require an Idempotency-Key header; the service claims it
 inside the movement's transaction, so retries replay the stored response
 without moving money again.
 """
+import json
 import uuid as uuid_lib
 
 from django.db import IntegrityError
@@ -38,7 +39,7 @@ from wallets.serializers import (
     TransferSerializer,
     WalletSerializer,
 )
-from wallets.services import MoneyServiceError, canonical_request_hash
+from wallets.services import MoneyServiceError
 
 # The only integrity violation wallet creation can legitimately hit.
 # Anything else must surface as a server error, never masquerade as a
@@ -111,13 +112,15 @@ MAX_IDEMPOTENCY_KEY_LENGTH = 255
 def money_response(status_code, body):
     """Render a money service result.
 
-    The service returns a live body dict for the first execution and
-    the exact stored JSON text for an idempotent replay; replayed
-    responses are therefore byte-identical to the original.
+    The first execution returns a live body dict and an idempotent
+    replay the exact stored JSON text. Both serialize through the same
+    compact JSON encoding that stores the response, so a replay is
+    byte-identical to the original response by construction - there is
+    no second serialization path that could drift.
     """
-    if isinstance(body, str):
-        return HttpResponse(body, status=status_code, content_type="application/json")
-    return Response(body, status=status_code)
+    if not isinstance(body, str):
+        body = json.dumps(body, separators=(",", ":"), ensure_ascii=True)
+    return HttpResponse(body, status=status_code, content_type="application/json")
 
 
 class MoneyEndpointMixin(TenantScopedViewMixin):
@@ -150,7 +153,6 @@ class WalletDepositView(MoneyEndpointMixin, APIView):
             wallet_uuid,
             serializer.validated_data["amount"],
             key,
-            canonical_request_hash("deposit", request.data),
         )
         return money_response(status_code, body)
 
@@ -167,7 +169,6 @@ class WalletWithdrawalView(MoneyEndpointMixin, APIView):
             wallet_uuid,
             serializer.validated_data["amount"],
             key,
-            canonical_request_hash("withdrawal", request.data),
         )
         return money_response(status_code, body)
 
@@ -186,7 +187,6 @@ class TransferCreateView(MoneyEndpointMixin, APIView):
             data["destination_wallet_id"],
             data["amount"],
             key,
-            canonical_request_hash("transfer", request.data),
         )
         return money_response(status_code, body)
 
@@ -203,7 +203,6 @@ class WalletReversalView(MoneyEndpointMixin, APIView):
             wallet_uuid,
             serializer.validated_data["transaction_id"],
             key,
-            canonical_request_hash("reversal", request.data),
         )
         return money_response(status_code, body)
 

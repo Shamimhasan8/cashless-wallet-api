@@ -252,8 +252,11 @@ class IdempotencyRecord(models.Model):
         choices=Operation.choices,
         editable=False,
     )
-    # SHA-256 hex digest of the operation and canonical request body;
-    # a key reused with a different payload is rejected, not replayed.
+    # SHA-256 hex digest of the complete semantic request identity:
+    # the operation, the normalized target resource UUIDs (wallets, and
+    # the original transaction for reversals), and the canonical
+    # payload. A key reused with any different request is rejected as
+    # a conflict, never replayed. See services.canonical_request_hash.
     request_hash = models.CharField(max_length=64, editable=False)
     response_status = models.PositiveSmallIntegerField(null=True, editable=False)
     # Exact serialized JSON response body for byte-identical replay.

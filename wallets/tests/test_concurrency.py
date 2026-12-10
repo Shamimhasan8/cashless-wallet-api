@@ -23,7 +23,6 @@ from django.test import TestCase, TransactionTestCase
 from rest_framework.test import APIClient
 
 from wallets.models import IdempotencyRecord, LedgerEntry, Tenant, Wallet, WalletTransaction
-from wallets.services import canonical_request_hash
 
 VALID_MOBILE = "07123456789"
 OTHER_MOBILE = "07987654321"
@@ -283,12 +282,6 @@ class TransferRollbackTests(TestCase):
                 transfer(
                     self.tenant, self.wallet.id, self.counterparty.id,
                     "10.00", "rollback-key",
-                    canonical_request_hash(
-                        "transfer",
-                        {"source_wallet_id": str(self.wallet.id),
-                         "destination_wallet_id": str(self.counterparty.id),
-                         "amount": "10.00"},
-                    ),
                 )
 
         # Nothing survived: no entries, no transaction row, no claim.

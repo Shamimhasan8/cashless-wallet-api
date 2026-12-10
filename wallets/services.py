@@ -3,15 +3,28 @@
 Every money operation follows one shape:
 
 1. resolve tenant (done centrally by the middleware before any view),
-2. validate the request shape,
-3. open one database transaction and claim the tenant-scoped
+2. resolve and ownership-check the target resources of the request
+   (wallets for every operation, the original transaction for
+   reversals) with plain tenant-scoped reads: a foreign-tenant or
+   nonexistent target is a 404 before any idempotency lookup happens,
+3. validate the deterministic request shape (amount format and limits),
+4. compute the request identity: operation, normalized target
+   resource UUIDs, and the parsed amount,
+5. open one database transaction and claim the tenant-scoped
    Idempotency-Key row,
-4. lock every affected wallet row with SELECT ... FOR UPDATE in
+6. lock every affected wallet row with SELECT ... FOR UPDATE in
    deterministic (UUID) order so opposing transfers cannot deadlock,
-5. re-validate wallet state and balances UNDER those locks,
-6. append the immutable ledger entries and update wallet balances in
+7. re-validate wallet state and balances UNDER those locks,
+8. append the immutable ledger entries and update wallet balances in
    the same transaction, and
-7. store the exact response on the idempotency record before commit.
+9. store the exact response on the idempotency record before commit.
+
+A replay of an already-processed key returns the stored response and
+never re-runs the stateful business checks (frozen, balance,
+already-reversed): a legitimate completed retry succeeds even if the
+wallet has changed since. Only the target ownership and existence
+checks run before every replay, because they protect the tenant
+boundary itself.
 
 Because a key claim, the ledger append, and the balance update share
 one transaction, any failure rolls everything back: a failed operation
@@ -85,16 +98,35 @@ class MoneyServiceError(APIException):
 # --- Request hashing ------------------------------------------------------
 
 
-def canonical_request_hash(operation: str, data) -> str:
-    """Hash the operation and the canonical request body.
+def canonical_request_hash(operation: str, data, *resources) -> str:
+    """Hash the complete semantic identity of one money request.
 
-    A key reused with a different operation or payload produces a
-    different hash and is rejected rather than replayed.
+    The identity is the operation, the normalized UUIDs of every target
+    resource (the wallet for deposits and withdrawals, both wallets for
+    transfers, the wallet and the original transaction for reversals),
+    and the canonical payload. A key reused with a different operation,
+    target resource, or amount produces a different hash and is
+    rejected as a conflict rather than replayed.
+
+    UUIDs are normalized through uuid.UUID(str(value)), so equivalent
+    spellings (case, braces, no hyphens) hash identically. Amounts are
+    hashed as parsed integer pence, so "10" and "10.00" are one and
+    the same request. Unknown extra body fields do not participate in
+    the identity, mirroring the serializers that ignore them.
     """
     canonical = json.dumps(
         data, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     )
-    return hashlib.sha256(f"{operation}|{canonical}".encode("utf-8")).hexdigest()
+    resource_ids = "|".join(_normalize_resource(resource) for resource in resources)
+    material = f"{operation}|{resource_ids}|{canonical}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _normalize_resource(value) -> str:
+    """Canonical lowercase hyphenated UUID string for hashing."""
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    return str(uuid.UUID(str(value)))
 
 
 # --- Amount parsing and validation ---------------------------------------
@@ -150,6 +182,27 @@ def wallet_uuid_or_404(value) -> uuid.UUID:
         raise MoneyServiceError("not_found", "Wallet not found.", 404)
 
 
+def transaction_uuid_or_404(value) -> uuid.UUID:
+    """Normalize a transaction identifier, mapping malformed to 404."""
+    try:
+        return uuid.UUID(str(value))
+    except (ValueError, AttributeError, TypeError):
+        raise MoneyServiceError("not_found", "Transaction not found.", 404)
+
+
+def get_transaction_or_404(tenant: Tenant, transaction_id) -> WalletTransaction:
+    """Fetch one transaction inside the tenant, or raise a 404.
+
+    Cross-tenant transaction identifiers are indistinguishable from
+    nonexistent ones: both raise not_found.
+    """
+    transaction_id = transaction_uuid_or_404(transaction_id)
+    try:
+        return WalletTransaction.objects.get(tenant=tenant, id=transaction_id)
+    except WalletTransaction.DoesNotExist:
+        raise MoneyServiceError("not_found", "Transaction not found.", 404)
+
+
 def get_wallet_or_404(tenant: Tenant, wallet_id) -> Wallet:
     """Fetch one wallet inside the tenant, or raise a 404 domain error.
 
@@ -191,14 +244,16 @@ def lock_wallets(tenant: Tenant, wallet_ids) -> dict:
 def _replay(record: IdempotencyRecord, request_hash: str):
     """Return the stored response of an already-processed request.
 
-    Replays never move money: the caller receives the exact stored
-    response body and status. A different payload under the same key
-    is a client bug and is rejected.
+    Replays never move money and never re-run the stateful business
+    checks: the caller receives the exact stored response body and
+    status. A different operation, target resource, or amount under
+    the same key is a client bug and is rejected with 409 Conflict.
     """
     if record.request_hash != request_hash:
         raise MoneyServiceError(
             "idempotency_key_conflict",
             "This idempotency key was already used with a different request.",
+            409,
         )
     if record.response_status is None:
         # Unreachable in practice: records only commit together with a
@@ -298,13 +353,24 @@ def _apply_new_balance(wallet: Wallet, new_balance: int) -> None:
 # --- Money operations ------------------------------------------------------
 
 
-def deposit(tenant, wallet_id, amount_raw, idempotency_key, request_hash):
-    """Credit a wallet. Frozen wallets may receive deposits."""
+def deposit(tenant, wallet_id, amount_raw, idempotency_key):
+    """Credit a wallet. Frozen wallets may receive deposits.
+
+    The target wallet is resolved and ownership-checked before the
+    idempotency lookup, so a request reusing an existing key against a
+    foreign-tenant wallet is a 404, never a replay. The request
+    identity binds the operation to this wallet and the parsed amount,
+    so the same key aimed at a different wallet is a 409 conflict.
+    """
+    wallet_key = wallet_uuid_or_404(wallet_id)
+    get_wallet_or_404(tenant, wallet_key)
+    amount = parse_amount_pence(amount_raw)
+    validate_amount(amount, is_withdrawal=False)
+    request_hash = canonical_request_hash(
+        "deposit", {"amount": amount}, wallet_key
+    )
 
     def action():
-        amount = parse_amount_pence(amount_raw)
-        validate_amount(amount, is_withdrawal=False)
-        wallet_key = wallet_uuid_or_404(wallet_id)
         wallet = lock_wallets(tenant, [wallet_key])[wallet_key]
         new_balance = wallet.balance + amount
         if new_balance > MAX_BALANCE_PENCE:
@@ -332,13 +398,22 @@ def deposit(tenant, wallet_id, amount_raw, idempotency_key, request_hash):
     )
 
 
-def withdraw(tenant, wallet_id, amount_raw, idempotency_key, request_hash):
-    """Debit an active wallet with sufficient funds."""
+def withdraw(tenant, wallet_id, amount_raw, idempotency_key):
+    """Debit an active wallet with sufficient funds.
+
+    Same ownership-before-replay and request-identity rules as the
+    deposit operation; the frozen-state and balance checks run only for
+    a first execution, never for a legitimate replay.
+    """
+    wallet_key = wallet_uuid_or_404(wallet_id)
+    get_wallet_or_404(tenant, wallet_key)
+    amount = parse_amount_pence(amount_raw)
+    validate_amount(amount, is_withdrawal=True)
+    request_hash = canonical_request_hash(
+        "withdrawal", {"amount": amount}, wallet_key
+    )
 
     def action():
-        amount = parse_amount_pence(amount_raw)
-        validate_amount(amount, is_withdrawal=True)
-        wallet_key = wallet_uuid_or_404(wallet_id)
         wallet = lock_wallets(tenant, [wallet_key])[wallet_key]
         _require_active(wallet)
         if wallet.balance < amount:
@@ -368,28 +443,38 @@ def withdraw(tenant, wallet_id, amount_raw, idempotency_key, request_hash):
 
 def transfer(
     tenant, source_wallet_id, destination_wallet_id, amount_raw,
-    idempotency_key, request_hash,
+    idempotency_key,
 ):
     """Move funds between two wallets of the same tenant.
 
     Creates exactly two linked ledger entries (transfer_out on the
     source, transfer_in on the destination) under one transaction row.
     A frozen source is rejected; a frozen destination may receive.
+
+    Both wallets are resolved and ownership-checked before the
+    idempotency lookup, and the request identity binds the operation to
+    both wallet UUIDs plus the parsed amount, so the same key aimed at
+    a different wallet pair is a 409 conflict.
     """
+    source_key = wallet_uuid_or_404(source_wallet_id)
+    destination_key = wallet_uuid_or_404(destination_wallet_id)
+    get_wallet_or_404(tenant, source_key)
+    get_wallet_or_404(tenant, destination_key)
+    amount = parse_amount_pence(amount_raw)
+    validate_amount(amount, is_withdrawal=False)
+    request_hash = canonical_request_hash(
+        "transfer", {"amount": amount}, source_key, destination_key
+    )
 
     def action():
-        source_id = wallet_uuid_or_404(source_wallet_id)
-        destination_id = wallet_uuid_or_404(destination_wallet_id)
-        if source_id == destination_id:
+        if source_key == destination_key:
             raise MoneyServiceError(
                 "self_transfer_not_allowed",
                 "Source and destination wallets must be different.",
             )
-        amount = parse_amount_pence(amount_raw)
-        validate_amount(amount, is_withdrawal=False)
-        locked = lock_wallets(tenant, [source_id, destination_id])
-        source = locked[source_id]
-        destination = locked[destination_id]
+        locked = lock_wallets(tenant, [source_key, destination_key])
+        source = locked[source_key]
+        destination = locked[destination_key]
         _require_active(source)
         if source.balance < amount:
             raise MoneyServiceError("insufficient_funds", "Insufficient funds.")
@@ -429,7 +514,7 @@ def transfer(
     )
 
 
-def reverse_deposit(tenant, wallet_id, transaction_id, idempotency_key, request_hash):
+def reverse_deposit(tenant, wallet_id, transaction_id, idempotency_key):
     """Compensate a deposit with a new reversal entry.
 
     Only deposits may be reversed, in full. The reversal entry points
@@ -437,17 +522,24 @@ def reverse_deposit(tenant, wallet_id, transaction_id, idempotency_key, request_
     reference, so the database prevents a second reversal even if the
     pre-lock check were bypassed. Frozen wallets and wallets whose
     remaining balance is lower than the deposit are rejected.
+
+    The wallet and the original transaction are resolved and
+    ownership-checked before the idempotency lookup; the request
+    identity binds the operation to both, so the same key aimed at a
+    different wallet or transaction is a 409 conflict. The
+    already-reversed, frozen, and balance checks run only for a first
+    execution, never for a legitimate replay.
     """
+    wallet_key = wallet_uuid_or_404(wallet_id)
+    get_wallet_or_404(tenant, wallet_key)
+    transaction_key = transaction_uuid_or_404(transaction_id)
+    original_txn = get_transaction_or_404(tenant, transaction_key)
+    request_hash = canonical_request_hash(
+        "reversal", {}, wallet_key, transaction_key
+    )
 
     def action():
-        wallet_key = wallet_uuid_or_404(wallet_id)
         wallet = lock_wallets(tenant, [wallet_key])[wallet_key]
-        try:
-            original_txn = WalletTransaction.objects.get(
-                id=uuid.UUID(str(transaction_id)), tenant=tenant
-            )
-        except (WalletTransaction.DoesNotExist, ValueError):
-            raise MoneyServiceError("not_found", "Transaction not found.", 404)
         if original_txn.type != WalletTransaction.Type.DEPOSIT:
             raise MoneyServiceError(
                 "invalid_reversal_target",

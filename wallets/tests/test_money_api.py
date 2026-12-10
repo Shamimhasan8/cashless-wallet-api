@@ -14,7 +14,7 @@ from django.test import TestCase
 
 from rest_framework.test import APIClient
 
-from wallets.models import LedgerEntry, Tenant, Wallet
+from wallets.models import LedgerEntry, Tenant, Wallet, WalletTransaction
 
 VALID_MOBILE = "07123456789"
 OTHER_MOBILE = "07987654321"
@@ -160,12 +160,218 @@ class DepositAPITests(MoneyAPITestCase):
         self.assertEqual(self.wallet.balance, 2500)
         self.assertEqual(LedgerEntry.objects.count(), 1)
 
-    def test_deposit_same_key_different_payload_400(self):
+    def test_deposit_same_key_different_payload_409(self):
         self.deposit(self.wallet, "25.00", key="conflict-key")
         response = self.deposit(self.wallet, "30.00", key="conflict-key")
-        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(
+            response.json(),
+            {
+                "error": {
+                    "code": "idempotency_key_conflict",
+                    "message": (
+                        "This idempotency key was already used with a different "
+                        "request."
+                    ),
+                }
+            },
+        )
+
+
+class IdempotencyIdentityAPITests(MoneyAPITestCase):
+    """Idempotency binds to the complete semantic request identity:
+    operation, target resources, and amount, with ownership checked
+    before any replay. All through the public API endpoints."""
+
+    def test_same_key_different_wallet_same_tenant_409(self):
+        first = self.deposit(self.wallet, "25.00", key="wallet-identity")
+        second = self.deposit(self.counterparty, "25.00", key="wallet-identity")
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 409)
+        self.assertEqual(
+            second.json()["error"]["code"], "idempotency_key_conflict"
+        )
+        # Only the first wallet was credited.
+        self.wallet.refresh_from_db()
+        self.counterparty.refresh_from_db()
+        self.assertEqual(self.wallet.balance, 2500)
+        self.assertEqual(self.counterparty.balance, 0)
+        self.assertEqual(LedgerEntry.objects.count(), 1)
+
+    def test_same_key_other_tenants_wallet_404_before_replay(self):
+        """A replay attempt against another tenant's wallet must 404:
+        ownership is validated before any stored response is returned.
+        The caller keeps their own (valid) tenant header and an
+        already-claimed key, but points the URL at a foreign wallet."""
+        other_wallet = self.create_wallet(self.other, VALID_MOBILE, "Eve")
+        self.deposit(self.wallet, "25.00", key="cross-tenant-replay")
+        response = self.deposit(
+            other_wallet, "25.00", key="cross-tenant-replay"
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json()["error"]["code"], "not_found")
+        other_wallet.refresh_from_db()
+        self.assertEqual(other_wallet.balance, 0)
+        self.assertEqual(LedgerEntry.objects.count(), 1)
+
+    def test_same_key_different_operation_409(self):
+        self.deposit(self.wallet, "10.00", key="operation-identity")
+        self.fund(self.wallet, 10_000)
+        response = self.withdraw(self.wallet, "10.00", key="operation-identity")
+        self.assertEqual(response.status_code, 409)
         self.assertEqual(
             response.json()["error"]["code"], "idempotency_key_conflict"
+        )
+
+    def test_withdrawal_same_key_different_wallet_409(self):
+        self.fund(self.wallet, 5000)
+        self.fund(self.counterparty, 5000)
+        first = self.withdraw(self.wallet, "10.00", key="wd-identity")
+        second = self.withdraw(
+            self.counterparty, "10.00", key="wd-identity"
+        )
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 409)
+        self.wallet.refresh_from_db()
+        self.counterparty.refresh_from_db()
+        self.assertEqual(self.wallet.balance, 4000)
+        self.assertEqual(self.counterparty.balance, 5000)
+
+    def test_transfer_same_key_swapped_wallets_409(self):
+        self.fund(self.wallet, 5000)
+        self.fund(self.counterparty, 5000)
+        first = self.transfer(
+            self.wallet, self.counterparty, "10.00", key="tr-identity"
+        )
+        swapped = self.transfer(
+            self.counterparty, self.wallet, "10.00", key="tr-identity"
+        )
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(swapped.status_code, 409)
+        self.assertEqual(
+            swapped.json()["error"]["code"], "idempotency_key_conflict"
+        )
+
+    def test_reversal_same_key_different_transaction_409(self):
+        first_deposit = self.deposit(self.wallet, "10.00", key="dep-one").json()
+        second_deposit = self.deposit(self.wallet, "10.00", key="dep-two").json()
+        first = self.client.post(
+            f"/api/v1/wallets/{self.wallet.id}/reversals/",
+            {"transaction_id": first_deposit["id"]},
+            format="json",
+            **self.auth(), **self.key("rev-identity"),
+        )
+        second = self.client.post(
+            f"/api/v1/wallets/{self.wallet.id}/reversals/",
+            {"transaction_id": second_deposit["id"]},
+            format="json",
+            **self.auth(), **self.key("rev-identity"),
+        )
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 409)
+        self.assertEqual(
+            second.json()["error"]["code"], "idempotency_key_conflict"
+        )
+        self.assertEqual(
+            LedgerEntry.objects.filter(type="deposit_reversal").count(), 1
+        )
+
+    def test_reversal_same_key_foreign_wallet_404(self):
+        """The reversal endpoint's wallet URL targets another tenant's
+        wallet: 404 before any replay, even though the caller's own
+        tenant already claimed this key for the same transaction."""
+        other_wallet = self.create_wallet(self.other, VALID_MOBILE, "Eve")
+        deposit = self.deposit(self.wallet, "10.00", key="rev-cross-dep").json()
+        first = self.client.post(
+            f"/api/v1/wallets/{self.wallet.id}/reversals/",
+            {"transaction_id": deposit["id"]},
+            format="json",
+            **self.auth(), **self.key("rev-cross"),
+        )
+        self.assertEqual(first.status_code, 201)
+        response = self.client.post(
+            f"/api/v1/wallets/{other_wallet.id}/reversals/",
+            {"transaction_id": deposit["id"]},
+            format="json",
+            **self.auth(), **self.key("rev-cross"),
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json()["error"]["code"], "not_found")
+
+    def test_completed_retry_replays_after_state_changes(self):
+        """A legitimate retry returns the original response even after
+        the wallet was frozen and its balance changed - replayed
+        requests never re-run business checks."""
+        first = self.deposit(self.wallet, "25.00", key="stable-retry")
+        self.assertEqual(first.status_code, 201)
+        self.client.post(
+            f"/api/v1/wallets/{self.wallet.id}/freeze/", **self.auth()
+        )
+        # Retry while frozen: the stored response replays, the frozen
+        # rule does not apply to a completed operation.
+        second = self.deposit(self.wallet, "25.00", key="stable-retry")
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(first.content, second.content)
+        self.assertEqual(LedgerEntry.objects.count(), 1)
+
+        self.client.post(
+            f"/api/v1/wallets/{self.wallet.id}/unfreeze/", **self.auth()
+        )
+        withdrawal = self.withdraw(self.wallet, "10.00", key="wd-retry")
+        self.assertEqual(withdrawal.status_code, 201)
+        drain = self.withdraw(self.wallet, "15.00", key="wd-drain")
+        self.assertEqual(drain.status_code, 201)
+        # Balance is now 0.00, far below the withdrawal amount; the
+        # completed withdrawal still replays its stored response.
+        replay = self.withdraw(self.wallet, "10.00", key="wd-retry")
+        self.assertEqual(replay.status_code, 201)
+        self.assertEqual(withdrawal.content, replay.content)
+        self.assertEqual(LedgerEntry.objects.count(), 3)
+        self.wallet.refresh_from_db()
+        self.assertEqual(self.wallet.balance, 0)
+
+    def test_equivalent_amount_forms_replay(self):
+        """"10.00" and "10" parse to the same pence: one identity."""
+        first = self.deposit(self.wallet, "10.00", key="equiv-form")
+        second = self.deposit(self.wallet, "10", key="equiv-form")
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(first.content, second.content)
+        self.assertEqual(LedgerEntry.objects.count(), 1)
+
+    def test_transfer_retry_replays_byte_identical(self):
+        self.fund(self.wallet, 5000)
+        first = self.transfer(
+            self.wallet, self.counterparty, "10.00", key="tr-retry"
+        )
+        second = self.transfer(
+            self.wallet, self.counterparty, "10.00", key="tr-retry"
+        )
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(first.content, second.content)
+        self.assertEqual(LedgerEntry.objects.count(), 2)
+        self.assertEqual(WalletTransaction.objects.count(), 1)
+
+    def test_reversal_retry_replays_byte_identical(self):
+        deposit = self.deposit(self.wallet, "50.00", key="rev-retry-dep").json()
+        first = self.client.post(
+            f"/api/v1/wallets/{self.wallet.id}/reversals/",
+            {"transaction_id": deposit["id"]},
+            format="json",
+            **self.auth(), **self.key("rev-retry"),
+        )
+        second = self.client.post(
+            f"/api/v1/wallets/{self.wallet.id}/reversals/",
+            {"transaction_id": deposit["id"]},
+            format="json",
+            **self.auth(), **self.key("rev-retry"),
+        )
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(first.content, second.content)
+        self.assertEqual(
+            LedgerEntry.objects.filter(type="deposit_reversal").count(), 1
         )
 
 

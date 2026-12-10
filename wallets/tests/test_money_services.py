@@ -58,12 +58,10 @@ class ServiceTestCase(TestCase):
         Wallet.objects.filter(id=wallet.id).update(balance=pence)
         wallet.refresh_from_db()
 
-    def call(self, func, *args, key=None, body=None, operation=None):
+    def call(self, func, *args, key=None):
         """Invoke a service with a fresh idempotency key."""
         key = key or f"key-{uuid.uuid4()}"
-        operation = operation or func.__name__
-        payload = body if body is not None else {}
-        return func(*args, key, canonical_request_hash(operation, payload))
+        return func(*args, key)
 
     def assertError(self, context, code, status=None):
         with self.assertRaises(MoneyServiceError) as caught:
@@ -93,19 +91,12 @@ class AmountParsingTests(ServiceTestCase):
     def test_amount_below_minimum_rejected(self):
         for amount in ("0.99", "0.00", "0"):
             with self.subTest(amount=amount):
-                status, body = None, None
                 with self.assertRaises(MoneyServiceError) as caught:
-                    self.call(
-                        deposit, self.tenant, self.wallet.id, amount,
-                        body={"amount": amount}, operation="deposit",
-                    )
+                    self.call(deposit, self.tenant, self.wallet.id, amount)
                 self.assertEqual(caught.exception.code, "amount_below_minimum")
 
     def test_minimum_amount_accepted(self):
-        status, body = self.call(
-            deposit, self.tenant, self.wallet.id, "1.00",
-            body={"amount": "1.00"}, operation="deposit",
-        )
+        status, body = self.call(deposit, self.tenant, self.wallet.id, "1.00")
         self.assertEqual(status, 201)
         self.assertEqual(body["amount"], "1.00")
         self.wallet.refresh_from_db()
@@ -114,41 +105,32 @@ class AmountParsingTests(ServiceTestCase):
     def test_withdrawal_limit_boundary(self):
         self.fund(self.wallet, MAX_WITHDRAWAL_PENCE + 100)
         status, body = self.call(
-            withdraw, self.tenant, self.wallet.id, "5000.00",
-            body={"amount": "5000.00"}, operation="withdrawal",
+            withdraw, self.tenant, self.wallet.id, "5000.00"
         )
         self.assertEqual(status, 201)
         self.assertError(
-            lambda: self.call(
-                withdraw, self.tenant, self.wallet.id, "5000.01",
-                body={"amount": "5000.01"}, operation="withdrawal",
-            ),
+            lambda: self.call(withdraw, self.tenant, self.wallet.id, "5000.01"),
             "withdrawal_limit_exceeded",
         )
 
     def test_operation_amount_overflow_guard(self):
         self.assertError(
             lambda: self.call(
-                deposit, self.tenant, self.wallet.id, "1000000.01",
-                body={"amount": "1000000.01"}, operation="deposit",
+                deposit, self.tenant, self.wallet.id, "1000000.01"
             ),
             "amount_too_large",
         )
         # A hugely overlong digit string parses to a big integer but must
         # still be rejected by the limit, never overflow anything.
         self.assertError(
-            lambda: self.call(
-                deposit, self.tenant, self.wallet.id, "9" * 30,
-                body={"amount": "9" * 30}, operation="deposit",
-            ),
+            lambda: self.call(deposit, self.tenant, self.wallet.id, "9" * 30),
             "amount_too_large",
         )
 
 
 class DepositServiceTests(ServiceTestCase):
     def test_deposit_updates_balance_and_appends_entry(self):
-        status, body = self.call(deposit, self.tenant, self.wallet.id, "25.00",
-                                 body={"amount": "25.00"}, operation="deposit")
+        status, body = self.call(deposit, self.tenant, self.wallet.id, "25.00")
         self.assertEqual(status, 201)
         self.assertEqual(body["type"], "deposit")
         self.assertEqual(body["amount"], "25.00")
@@ -166,32 +148,28 @@ class DepositServiceTests(ServiceTestCase):
 
     def test_frozen_wallet_can_receive_deposits(self):
         freeze(self.tenant, self.wallet.id)
-        status, body = self.call(deposit, self.tenant, self.wallet.id, "5.00",
-                                 body={"amount": "5.00"}, operation="deposit")
+        status, body = self.call(deposit, self.tenant, self.wallet.id, "5.00")
         self.assertEqual(status, 201)
         self.wallet.refresh_from_db()
         self.assertEqual(self.wallet.balance, 500)
 
     def test_deposit_unknown_wallet_404(self):
         self.assertError(
-            lambda: self.call(deposit, self.tenant, uuid.uuid4(), "5.00",
-                              body={"amount": "5.00"}, operation="deposit"),
+            lambda: self.call(deposit, self.tenant, uuid.uuid4(), "5.00"),
             "not_found", 404,
         )
 
     def test_deposit_cross_tenant_wallet_404(self):
         other_wallet = self.make_wallet(self.other, VALID_MOBILE)
         self.assertError(
-            lambda: self.call(deposit, self.tenant, other_wallet.id, "5.00",
-                              body={"amount": "5.00"}, operation="deposit"),
+            lambda: self.call(deposit, self.tenant, other_wallet.id, "5.00"),
             "not_found", 404,
         )
 
     def test_deposit_rejects_balance_overflow(self):
         self.fund(self.wallet, MAX_BALANCE_PENCE)
         self.assertError(
-            lambda: self.call(deposit, self.tenant, self.wallet.id, "1.00",
-                              body={"amount": "1.00"}, operation="deposit"),
+            lambda: self.call(deposit, self.tenant, self.wallet.id, "1.00"),
             "wallet_balance_limit_exceeded",
         )
         self.wallet.refresh_from_db()
@@ -201,8 +179,7 @@ class DepositServiceTests(ServiceTestCase):
 class WithdrawServiceTests(ServiceTestCase):
     def test_withdraw_updates_balance_and_appends_negative_entry(self):
         self.fund(self.wallet, 3000)
-        status, body = self.call(withdraw, self.tenant, self.wallet.id, "10.00",
-                                 body={"amount": "10.00"}, operation="withdrawal")
+        status, body = self.call(withdraw, self.tenant, self.wallet.id, "10.00")
         self.assertEqual(status, 201)
         self.assertEqual(body["wallet_balance"], "20.00")
         self.assertEqual(body["amount"], "10.00")
@@ -215,8 +192,7 @@ class WithdrawServiceTests(ServiceTestCase):
     def test_withdraw_insufficient_funds(self):
         self.fund(self.wallet, 500)
         self.assertError(
-            lambda: self.call(withdraw, self.tenant, self.wallet.id, "10.00",
-                              body={"amount": "10.00"}, operation="withdrawal"),
+            lambda: self.call(withdraw, self.tenant, self.wallet.id, "10.00"),
             "insufficient_funds",
         )
         self.wallet.refresh_from_db()
@@ -225,8 +201,7 @@ class WithdrawServiceTests(ServiceTestCase):
 
     def test_withdraw_exactly_balance_allowed(self):
         self.fund(self.wallet, 1000)
-        status, body = self.call(withdraw, self.tenant, self.wallet.id, "10.00",
-                                 body={"amount": "10.00"}, operation="withdrawal")
+        status, body = self.call(withdraw, self.tenant, self.wallet.id, "10.00")
         self.assertEqual(status, 201)
         self.wallet.refresh_from_db()
         self.assertEqual(self.wallet.balance, 0)
@@ -235,8 +210,7 @@ class WithdrawServiceTests(ServiceTestCase):
         self.fund(self.wallet, 3000)
         freeze(self.tenant, self.wallet.id)
         self.assertError(
-            lambda: self.call(withdraw, self.tenant, self.wallet.id, "10.00",
-                              body={"amount": "10.00"}, operation="withdrawal"),
+            lambda: self.call(withdraw, self.tenant, self.wallet.id, "10.00"),
             "wallet_frozen",
         )
         self.wallet.refresh_from_db()
@@ -248,11 +222,7 @@ class TransferServiceTests(ServiceTestCase):
     def test_transfer_creates_two_linked_entries(self):
         self.fund(self.wallet, 3000)
         status, body = self.call(
-            transfer, self.tenant, self.wallet.id, self.counterparty.id, "10.00",
-            body={"source_wallet_id": str(self.wallet.id),
-                  "destination_wallet_id": str(self.counterparty.id),
-                  "amount": "10.00"},
-            operation="transfer",
+            transfer, self.tenant, self.wallet.id, self.counterparty.id, "10.00"
         )
         self.assertEqual(status, 201)
         self.assertEqual(body["type"], "transfer")
@@ -281,11 +251,7 @@ class TransferServiceTests(ServiceTestCase):
         self.fund(self.wallet, 3000)
         self.assertError(
             lambda: self.call(
-                transfer, self.tenant, self.wallet.id, self.wallet.id, "10.00",
-                body={"source_wallet_id": str(self.wallet.id),
-                      "destination_wallet_id": str(self.wallet.id),
-                      "amount": "10.00"},
-                operation="transfer",
+                transfer, self.tenant, self.wallet.id, self.wallet.id, "10.00"
             ),
             "self_transfer_not_allowed",
         )
@@ -296,11 +262,7 @@ class TransferServiceTests(ServiceTestCase):
         self.assertError(
             lambda: self.call(
                 transfer, self.tenant, self.wallet.id, self.counterparty.id,
-                "10.00",
-                body={"source_wallet_id": str(self.wallet.id),
-                      "destination_wallet_id": str(self.counterparty.id),
-                      "amount": "10.00"},
-                operation="transfer",
+                "10.00"
             ),
             "insufficient_funds",
         )
@@ -316,11 +278,7 @@ class TransferServiceTests(ServiceTestCase):
         self.assertError(
             lambda: self.call(
                 transfer, self.tenant, self.wallet.id, self.counterparty.id,
-                "10.00",
-                body={"source_wallet_id": str(self.wallet.id),
-                      "destination_wallet_id": str(self.counterparty.id),
-                      "amount": "10.00"},
-                operation="transfer",
+                "10.00"
             ),
             "wallet_frozen",
         )
@@ -329,11 +287,7 @@ class TransferServiceTests(ServiceTestCase):
         self.fund(self.wallet, 3000)
         freeze(self.tenant, self.counterparty.id)
         status, body = self.call(
-            transfer, self.tenant, self.wallet.id, self.counterparty.id, "10.00",
-            body={"source_wallet_id": str(self.wallet.id),
-                  "destination_wallet_id": str(self.counterparty.id),
-                  "amount": "10.00"},
-            operation="transfer",
+            transfer, self.tenant, self.wallet.id, self.counterparty.id, "10.00"
         )
         self.assertEqual(status, 201)
         self.counterparty.refresh_from_db()
@@ -345,11 +299,7 @@ class TransferServiceTests(ServiceTestCase):
         self.fund(self.wallet, 3000)
         self.assertError(
             lambda: self.call(
-                transfer, self.tenant, self.wallet.id, other_wallet.id, "10.00",
-                body={"source_wallet_id": str(self.wallet.id),
-                      "destination_wallet_id": str(other_wallet.id),
-                      "amount": "10.00"},
-                operation="transfer",
+                transfer, self.tenant, self.wallet.id, other_wallet.id, "10.00"
             ),
             "not_found", 404,
         )
@@ -357,17 +307,13 @@ class TransferServiceTests(ServiceTestCase):
 
 class ReversalServiceTests(ServiceTestCase):
     def deposit_once(self, amount="50.00"):
-        status, body = self.call(
-            deposit, self.tenant, self.wallet.id, amount,
-            body={"amount": amount}, operation="deposit",
-        )
+        status, body = self.call(deposit, self.tenant, self.wallet.id, amount)
         return body
 
     def test_reversal_compensates_deposit(self):
         original = self.deposit_once("50.00")
         status, body = self.call(
-            reverse_deposit, self.tenant, self.wallet.id, original["id"],
-            body={"transaction_id": original["id"]}, operation="reversal",
+            reverse_deposit, self.tenant, self.wallet.id, original["id"]
         )
         self.assertEqual(status, 201)
         self.assertEqual(body["type"], "deposit_reversal")
@@ -391,13 +337,11 @@ class ReversalServiceTests(ServiceTestCase):
     def test_reversal_only_for_deposits(self):
         self.fund(self.wallet, 3000)
         withdrawal = self.call(
-            withdraw, self.tenant, self.wallet.id, "10.00",
-            body={"amount": "10.00"}, operation="withdrawal",
+            withdraw, self.tenant, self.wallet.id, "10.00"
         )[1]
         self.assertError(
             lambda: self.call(
-                reverse_deposit, self.tenant, self.wallet.id, withdrawal["id"],
-                body={"transaction_id": withdrawal["id"]}, operation="reversal",
+                reverse_deposit, self.tenant, self.wallet.id, withdrawal["id"]
             ),
             "invalid_reversal_target",
         )
@@ -406,8 +350,7 @@ class ReversalServiceTests(ServiceTestCase):
         self.deposit_once()
         self.assertError(
             lambda: self.call(
-                reverse_deposit, self.tenant, self.wallet.id, uuid.uuid4(),
-                body={"transaction_id": str(uuid.uuid4())}, operation="reversal",
+                reverse_deposit, self.tenant, self.wallet.id, uuid.uuid4()
             ),
             "not_found", 404,
         )
@@ -416,8 +359,7 @@ class ReversalServiceTests(ServiceTestCase):
         original = self.deposit_once()
         self.assertError(
             lambda: self.call(
-                reverse_deposit, self.other, self.wallet.id, original["id"],
-                body={"transaction_id": original["id"]}, operation="reversal",
+                reverse_deposit, self.other, self.wallet.id, original["id"]
             ),
             "not_found", 404,
         )
@@ -427,8 +369,7 @@ class ReversalServiceTests(ServiceTestCase):
         self.assertError(
             lambda: self.call(
                 reverse_deposit, self.tenant, self.counterparty.id,
-                original["id"],
-                body={"transaction_id": original["id"]}, operation="reversal",
+                original["id"]
             ),
             "invalid_reversal_target",
         )
@@ -436,13 +377,11 @@ class ReversalServiceTests(ServiceTestCase):
     def test_duplicate_reversal_rejected(self):
         original = self.deposit_once()
         self.call(
-            reverse_deposit, self.tenant, self.wallet.id, original["id"],
-            body={"transaction_id": original["id"]}, operation="reversal",
+            reverse_deposit, self.tenant, self.wallet.id, original["id"]
         )
         exc = self.assertError(
             lambda: self.call(
-                reverse_deposit, self.tenant, self.wallet.id, original["id"],
-                body={"transaction_id": original["id"]}, operation="reversal",
+                reverse_deposit, self.tenant, self.wallet.id, original["id"]
             ),
             "transaction_already_reversed", 409,
         )
@@ -451,17 +390,12 @@ class ReversalServiceTests(ServiceTestCase):
         """A deposit already spent cannot push the wallet negative."""
         original = self.deposit_once("50.00")
         self.call(
-            transfer, self.tenant, self.wallet.id, self.counterparty.id, "40.00",
-            body={"source_wallet_id": str(self.wallet.id),
-                  "destination_wallet_id": str(self.counterparty.id),
-                  "amount": "40.00"},
-            operation="transfer",
+            transfer, self.tenant, self.wallet.id, self.counterparty.id, "40.00"
         )
         # Remaining balance 10.00 < 50.00 to reverse.
         self.assertError(
             lambda: self.call(
-                reverse_deposit, self.tenant, self.wallet.id, original["id"],
-                body={"transaction_id": original["id"]}, operation="reversal",
+                reverse_deposit, self.tenant, self.wallet.id, original["id"]
             ),
             "insufficient_funds",
         )
@@ -474,8 +408,7 @@ class ReversalServiceTests(ServiceTestCase):
         freeze(self.tenant, self.wallet.id)
         self.assertError(
             lambda: self.call(
-                reverse_deposit, self.tenant, self.wallet.id, original["id"],
-                body={"transaction_id": original["id"]}, operation="reversal",
+                reverse_deposit, self.tenant, self.wallet.id, original["id"]
             ),
             "wallet_frozen",
         )
@@ -488,15 +421,12 @@ class ReversalServiceTests(ServiceTestCase):
 
 class IdempotencyServiceTests(ServiceTestCase):
     def test_sequential_retry_replays_without_moving_money(self):
-        body = {"amount": "25.00"}
         key = "deposit-retry-1"
         first_status, first_body = deposit(
-            self.tenant, self.wallet.id, "25.00", key,
-            canonical_request_hash("deposit", body),
+            self.tenant, self.wallet.id, "25.00", key
         )
         second_status, second_body = deposit(
-            self.tenant, self.wallet.id, "25.00", key,
-            canonical_request_hash("deposit", body),
+            self.tenant, self.wallet.id, "25.00", key
         )
         self.assertEqual(first_status, second_status)
         self.assertEqual(first_status, 201)
@@ -510,15 +440,9 @@ class IdempotencyServiceTests(ServiceTestCase):
 
     def test_same_key_different_payload_conflict(self):
         key = "deposit-conflict-1"
-        deposit(
-            self.tenant, self.wallet.id, "25.00", key,
-            canonical_request_hash("deposit", {"amount": "25.00"}),
-        )
+        deposit(self.tenant, self.wallet.id, "25.00", key)
         self.assertError(
-            lambda: deposit(
-                self.tenant, self.wallet.id, "30.00", key,
-                canonical_request_hash("deposit", {"amount": "30.00"}),
-            ),
+            lambda: deposit(self.tenant, self.wallet.id, "30.00", key),
             "idempotency_key_conflict",
         )
         self.wallet.refresh_from_db()
@@ -527,29 +451,45 @@ class IdempotencyServiceTests(ServiceTestCase):
     def test_same_key_different_operation_conflict(self):
         """A key claimed by a deposit cannot drive a withdrawal."""
         key = "cross-operation-1"
-        deposit(
-            self.tenant, self.wallet.id, "25.00", key,
-            canonical_request_hash("deposit", {"amount": "25.00"}),
-        )
+        deposit(self.tenant, self.wallet.id, "25.00", key)
         self.assertError(
-            lambda: withdraw(
-                self.tenant, self.wallet.id, "5.00", key,
-                canonical_request_hash("withdrawal", {"amount": "5.00"}),
-            ),
+            lambda: withdraw(self.tenant, self.wallet.id, "5.00", key),
             "idempotency_key_conflict",
         )
+
+    def test_same_key_different_wallet_conflict(self):
+        """Request identity includes the target wallet: the same key
+        aimed at another wallet of the same tenant is a conflict."""
+        key = "cross-wallet-1"
+        deposit(self.tenant, self.wallet.id, "25.00", key)
+        self.assertError(
+            lambda: deposit(self.tenant, self.counterparty.id, "25.00", key),
+            "idempotency_key_conflict",
+        )
+        self.counterparty.refresh_from_db()
+        self.assertEqual(self.counterparty.balance, 0)
+
+    def test_equivalent_amount_spellings_share_one_identity(self):
+        """Amount forms "10" and "10.00" parse to the same pence, so
+        they are the same request: the retry replays instead of
+        conflicting."""
+        key = "equivalent-amounts"
+        first_status, first_body = deposit(
+            self.tenant, self.wallet.id, "10.00", key
+        )
+        second_status, second_body = deposit(
+            self.tenant, self.wallet.id, "10", key
+        )
+        self.assertEqual(first_status, 201)
+        self.assertEqual(second_status, 201)
+        self.assertEqual(second_body, json.dumps(first_body, separators=(",", ":")))
+        self.assertEqual(LedgerEntry.objects.count(), 1)
 
     def test_key_scoped_per_tenant(self):
         key = "shared-key"
         other_wallet = self.make_wallet(self.other, VALID_MOBILE)
-        first = deposit(
-            self.tenant, self.wallet.id, "10.00", key,
-            canonical_request_hash("deposit", {"amount": "10.00"}),
-        )
-        second = deposit(
-            self.other, other_wallet.id, "10.00", key,
-            canonical_request_hash("deposit", {"amount": "10.00"}),
-        )
+        first = deposit(self.tenant, self.wallet.id, "10.00", key)
+        second = deposit(self.other, other_wallet.id, "10.00", key)
         self.assertEqual(first[0], 201)
         self.assertEqual(second[0], 201)
         self.assertEqual(IdempotencyRecord.objects.count(), 2)
@@ -559,17 +499,11 @@ class IdempotencyServiceTests(ServiceTestCase):
         caller may retry with the same key after fixing the problem."""
         key = "retry-after-failure"
         self.assertError(
-            lambda: withdraw(
-                self.tenant, self.wallet.id, "25.00", key,
-                canonical_request_hash("withdrawal", {"amount": "25.00"}),
-            ),
+            lambda: withdraw(self.tenant, self.wallet.id, "25.00", key),
             "insufficient_funds",
         )
         self.assertEqual(IdempotencyRecord.objects.count(), 0)
-        deposit(
-            self.tenant, self.wallet.id, "50.00", key,
-            canonical_request_hash("deposit", {"amount": "50.00"}),
-        )
+        deposit(self.tenant, self.wallet.id, "50.00", key)
         self.assertEqual(IdempotencyRecord.objects.count(), 1)
         self.wallet.refresh_from_db()
         self.assertEqual(self.wallet.balance, 5000)
@@ -610,3 +544,42 @@ class RequestHashTests(TestCase):
             canonical_request_hash("deposit", {"amount": "1.00"}),
             canonical_request_hash("deposit", {"amount": "2.00"}),
         )
+
+    def test_hash_binds_target_resources(self):
+        """The identity includes the target resource UUIDs, so the same
+        operation aimed at two different wallets differs."""
+        wallet_a, wallet_b = uuid.uuid4(), uuid.uuid4()
+        self.assertNotEqual(
+            canonical_request_hash("deposit", {"amount": 1000}, wallet_a),
+            canonical_request_hash("deposit", {"amount": 1000}, wallet_b),
+        )
+        first_txn, second_txn = uuid.uuid4(), uuid.uuid4()
+        self.assertNotEqual(
+            canonical_request_hash("reversal", {}, wallet_a, first_txn),
+            canonical_request_hash("reversal", {}, wallet_a, second_txn),
+        )
+        # Both transfer directions are distinct requests.
+        self.assertNotEqual(
+            canonical_request_hash(
+                "transfer", {"amount": 1000}, wallet_a, wallet_b
+            ),
+            canonical_request_hash(
+                "transfer", {"amount": 1000}, wallet_b, wallet_a
+            ),
+        )
+
+    def test_hash_normalizes_equivalent_uuid_spellings(self):
+        """Case, braces, and hyphen variants of one UUID share identity."""
+        wallet = uuid.uuid4()
+        variants = (
+            wallet,
+            str(wallet),
+            str(wallet).upper(),
+            "{" + str(wallet) + "}",
+            str(wallet).replace("-", ""),
+        )
+        hashes = {
+            canonical_request_hash("deposit", {"amount": 1000}, variant)
+            for variant in variants
+        }
+        self.assertEqual(len(hashes), 1)

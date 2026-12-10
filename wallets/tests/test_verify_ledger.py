@@ -11,7 +11,7 @@ from django.core.management.base import CommandError
 from django.test import TestCase
 
 from wallets.models import LedgerEntry, Tenant, Wallet, WalletTransaction
-from wallets.services import canonical_request_hash, deposit, reverse_deposit, transfer
+from wallets.services import deposit, reverse_deposit, transfer
 
 VALID_MOBILE = "07123456789"
 OTHER_MOBILE = "07987654321"
@@ -43,29 +43,14 @@ class VerifyLedgerTests(TestCase):
 
     def seed_true_ledger(self):
         """Drive real money operations so every invariant holds."""
-        dep = deposit(
-            self.tenant, self.wallet.id, "50.00", "v-dep",
-            canonical_request_hash("deposit", {"amount": "50.00"}),
-        )
-        deposit(
-            self.tenant, self.wallet.id, "20.00", "v-dep-2",
-            canonical_request_hash("deposit", {"amount": "20.00"}),
-        )
+        dep = deposit(self.tenant, self.wallet.id, "50.00", "v-dep")
+        deposit(self.tenant, self.wallet.id, "20.00", "v-dep-2")
         transfer(
-            self.tenant, self.wallet.id, self.counterparty.id, "10.00", "v-tr",
-            canonical_request_hash(
-                "transfer",
-                {"source_wallet_id": str(self.wallet.id),
-                 "destination_wallet_id": str(self.counterparty.id),
-                 "amount": "10.00"},
-            ),
+            self.tenant, self.wallet.id, self.counterparty.id, "10.00", "v-tr"
         )
         # Balance is 60.00, enough to reverse the full 50.00 deposit.
         reverse_deposit(
-            self.tenant, self.wallet.id, dep[1]["id"], "v-rev",
-            canonical_request_hash(
-                "reversal", {"transaction_id": dep[1]["id"]}
-            ),
+            self.tenant, self.wallet.id, dep[1]["id"], "v-rev"
         )
 
     def test_consistent_ledger_passes_with_counts(self):
