@@ -264,6 +264,12 @@ def run_money_operation(operation, tenant, idempotency_key, request_hash, action
 # --- Ledger helpers --------------------------------------------------------
 
 
+def iso_z(moment) -> str:
+    """UTC timestamp in the same form the wallet endpoints render:
+    ISO 8601 with a Z suffix, never a mixed +00:00 suffix."""
+    return moment.isoformat().replace("+00:00", "Z")
+
+
 def _append_entry(txn, wallet, entry_type, amount, balance_after, reversal_of=None):
     return LedgerEntry.objects.create(
         transaction=txn,
@@ -318,7 +324,7 @@ def deposit(tenant, wallet_id, amount_raw, idempotency_key, request_hash):
             "wallet_id": str(wallet.id),
             "wallet_balance": format_amount(new_balance),
             "status": "completed",
-            "created_at": txn.created_at.isoformat(),
+            "created_at": iso_z(txn.created_at),
         }
 
     return run_money_operation(
@@ -352,7 +358,7 @@ def withdraw(tenant, wallet_id, amount_raw, idempotency_key, request_hash):
             "wallet_id": str(wallet.id),
             "wallet_balance": format_amount(new_balance),
             "status": "completed",
-            "created_at": txn.created_at.isoformat(),
+            "created_at": iso_z(txn.created_at),
         }
 
     return run_money_operation(
@@ -415,7 +421,7 @@ def transfer(
             "source_balance": format_amount(new_source_balance),
             "destination_balance": format_amount(new_destination_balance),
             "status": "completed",
-            "created_at": txn.created_at.isoformat(),
+            "created_at": iso_z(txn.created_at),
         }
 
     return run_money_operation(
@@ -482,7 +488,7 @@ def reverse_deposit(tenant, wallet_id, transaction_id, idempotency_key, request_
             "wallet_id": str(wallet.id),
             "wallet_balance": format_amount(new_balance),
             "status": "completed",
-            "created_at": txn.created_at.isoformat(),
+            "created_at": iso_z(txn.created_at),
         }
 
     return run_money_operation(
@@ -582,7 +588,7 @@ def list_wallet_entries(tenant, wallet_id, cursor_token=None) -> dict:
                 "reverses_entry_id": (
                     str(entry.reversal_of_id) if entry.reversal_of_id else None
                 ),
-                "created_at": entry.created_at.isoformat(),
+                "created_at": iso_z(entry.created_at),
             }
             for entry in results
         ],
