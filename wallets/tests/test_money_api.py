@@ -21,6 +21,7 @@ from wallets.models import (
     Wallet,
     WalletTransaction,
 )
+from wallets.serializers import format_amount
 
 VALID_MOBILE = "07123456789"
 OTHER_MOBILE = "07987654321"
@@ -46,7 +47,17 @@ class MoneyAPITestCase(TestCase):
         return Wallet.objects.get(id=wallet_id)
 
     def fund(self, wallet, pence):
-        Wallet.objects.filter(id=wallet.id).update(balance=pence)
+        """Fund a wallet through a real deposit operation so tests
+        begin from consistent financial state: every balance is backed
+        by a ledger entry and reconciliation would pass."""
+        response = self.client.post(
+            f"/api/v1/wallets/{wallet.id}/deposits/",
+            {"amount": format_amount(pence)},
+            format="json",
+            **self.auth(), **{"HTTP_IDEMPOTENCY_KEY": f"fund-{uuid.uuid4()}"},
+        )
+        assert response.status_code == 201, response.content
+        wallet.refresh_from_db()
 
     def auth(self, tenant=None):
         return {"HTTP_X_TENANT_ID": str(tenant.id if tenant else self.tenant.id)}
@@ -399,8 +410,9 @@ class IdempotencyIdentityAPITests(MoneyAPITestCase):
         self.assertEqual(first.status_code, 201)
         self.assertEqual(second.status_code, 201)
         self.assertEqual(first.content, second.content)
-        self.assertEqual(LedgerEntry.objects.count(), 2)
-        self.assertEqual(WalletTransaction.objects.count(), 1)
+        # One funding deposit, then exactly two linked transfer entries.
+        self.assertEqual(LedgerEntry.objects.count(), 3)
+        self.assertEqual(WalletTransaction.objects.count(), 2)
 
     def test_reversal_retry_replays_byte_identical(self):
         deposit = self.deposit(self.wallet, "50.00", key="rev-retry-dep").json()

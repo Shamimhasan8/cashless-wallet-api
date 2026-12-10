@@ -6,6 +6,11 @@ are thread-local by construction and cannot be shared). Every worker
 records its PostgreSQL backend pid as evidence that the two requests
 truly used independent database connections.
 
+Wallets are funded through real deposit operations, so every test
+begins from consistent financial state and the strengthened race
+tests end by running the verify_ledger reconciliation command against
+the committed data.
+
 TransactionTestCase is required so each worker's transaction commits
 for real: a plain TestCase would hide everything from other
 connections inside one wrapping test transaction.
@@ -15,14 +20,17 @@ The candidate's independently authored edge-case test
 must be written separately by the candidate.
 """
 import threading
+import uuid as uuid_lib
 from unittest import mock
 
-from django.db import connection, connections, transaction
+from django.core.management import call_command
+from django.db import connection, connections
 from django.test import TestCase, TransactionTestCase
 
 from rest_framework.test import APIClient
 
 from wallets.models import IdempotencyRecord, LedgerEntry, Tenant, Wallet, WalletTransaction
+from wallets.serializers import format_amount
 
 VALID_MOBILE = "07123456789"
 OTHER_MOBILE = "07987654321"
@@ -44,9 +52,19 @@ class ThreadedMoneyTests(TransactionTestCase):
             tenant=self.tenant, owner_name="DestB", mobile=THIRD_MOBILE
         )
         self.headers = {"HTTP_X_TENANT_ID": str(self.tenant.id)}
+        self.client = APIClient()
 
     def fund(self, wallet, pence):
-        Wallet.objects.filter(id=wallet.id).update(balance=pence)
+        """Fund a wallet through a real deposit so tests begin from
+        consistent financial state (balance backed by ledger)."""
+        response = self.client.post(
+            f"/api/v1/wallets/{wallet.id}/deposits/",
+            {"amount": format_amount(pence)},
+            format="json",
+            HTTP_IDEMPOTENCY_KEY=f"fund-{uuid_lib.uuid4()}",
+            **self.headers,
+        )
+        assert response.status_code == 201, response.content
 
     def run_threads(self, workers):
         """Start every worker behind one barrier; collect (name, status,
@@ -127,7 +145,9 @@ class ThreadedMoneyTests(TransactionTestCase):
 
     def test_two_simultaneous_transfers_exactly_one_succeeds(self):
         """The mandated race: two transfers, each for the full balance,
-        leave exactly one winner and one insufficient_funds loser."""
+        leave exactly one winner and one insufficient_funds loser, with
+        correct final balances, exactly two linked ledger entries for
+        the winner, and a ledger that reconciles."""
         self.fund(self.source, 1000)
         outcomes = self.run_threads([
             ("A", self.transfer_request(self.source, self.dest_a, "10.00", "race-a")),
@@ -142,18 +162,36 @@ class ThreadedMoneyTests(TransactionTestCase):
         self.assertEqual(outcomes[loser][0], 400)
         self.assertIn(b"insufficient_funds", outcomes[loser][1])
 
+        # Final balances: the source is drained, only the winning
+        # destination was credited.
         self.source.refresh_from_db()
+        self.dest_a.refresh_from_db()
+        self.dest_b.refresh_from_db()
         self.assertEqual(self.source.balance, 0)
-        # Exactly one transfer committed: two linked entries, one
-        # transaction, one surviving idempotency claim.
+        winner_dest = self.dest_a if winner == "A" else self.dest_b
+        loser_dest = self.dest_b if winner == "A" else self.dest_a
+        self.assertEqual(winner_dest.balance, 1000)
+        self.assertEqual(loser_dest.balance, 0)
+
+        # Exactly one transfer committed: one transaction, two linked
+        # entries netting to zero, no duplicate money movement.
+        self.assertEqual(
+            WalletTransaction.objects.filter(type="transfer").count(), 1
+        )
         self.assertEqual(
             LedgerEntry.objects.filter(type="transfer_out").count(), 1
         )
         self.assertEqual(
-            WalletTransaction.objects.filter(type="transfer").count(), 1
+            LedgerEntry.objects.filter(type="transfer_in").count(), 1
         )
-        self.assertEqual(IdempotencyRecord.objects.count(), 1)
-        # The loser's claim rolled back with its transaction.
+        winning_txn = WalletTransaction.objects.get(type="transfer")
+        entries = list(winning_txn.entries.all())
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(sum(entry.amount for entry in entries), 0)
+
+        # The funding deposit plus the winner's claim survived; the
+        # loser's claim rolled back with its transaction.
+        self.assertEqual(IdempotencyRecord.objects.count(), 2)
         self.assertEqual(
             IdempotencyRecord.objects.filter(key="race-b").count()
             + IdempotencyRecord.objects.filter(key="race-a").count(),
@@ -161,6 +199,9 @@ class ThreadedMoneyTests(TransactionTestCase):
         )
         # Both workers used independent PostgreSQL connections.
         self.assertNotEqual(outcomes["A"][2], outcomes["B"][2])
+
+        # The committed financial state reconciles cleanly.
+        call_command("verify_ledger")
 
     def test_concurrent_duplicate_idempotency_key_moves_money_once(self):
         """Two simultaneous requests sharing one Idempotency-Key: one
@@ -246,6 +287,8 @@ class ThreadedMoneyTests(TransactionTestCase):
         self.assertEqual(
             WalletTransaction.objects.filter(type="transfer").count(), 2
         )
+        # No deadlock left inconsistent state behind.
+        call_command("verify_ledger")
 
 
 class TransferRollbackTests(TestCase):
