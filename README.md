@@ -1,12 +1,16 @@
-# Multi-Tenant Wallet API
+# Multi-Tenant Cashless Wallet API
 
-A Django REST Framework and PostgreSQL wallet service under development.
+A Django REST Framework and PostgreSQL wallet service: multi-tenant
+wallets, an immutable append-only ledger, transactional money movement
+(deposits, withdrawals, transfers, deposit reversals), database-enforced
+idempotency, cursor-paginated history, and reconciliation tooling.
 
-**Milestone 2:** tenant and wallet models with database constraints,
-centralized tenant isolation, wallet creation and retrieval endpoints,
-and a PostgreSQL-backed test suite. Money movement (deposits,
-withdrawals, transfers, ledger, idempotency) is deliberately not
-implemented yet.
+**Milestone 3 (final implementation):** all money operations run through
+one transactional service boundary with deterministic row locking,
+wallet freeze/unfreeze, compensating deposit reversals, tenant-scoped
+Idempotency-Key handling, and `manage.py verify_ledger` reconciliation.
+Milestones 1–2 (scaffold, CI, tenant isolation, wallet endpoints) are
+complete and preserved in the commit history.
 
 ## Setup
 
@@ -37,7 +41,7 @@ $env:DJANGO_DEBUG = "0"
 docker compose up -d --wait
 & $py manage.py check
 & $py manage.py migrate
-& $py manage.py shell -c "from django.db import connection; connection.ensure_connection(); print(connection.vendor); c=connection.cursor(); c.execute('SELECT current_database()'); print(c.fetchone()[0]); c.close()"
+& $py manage.py verify_ledger
 & $py manage.py test --verbosity 2
 & $py manage.py create_tenant "Example Org"
 ```
@@ -62,21 +66,21 @@ export DJANGO_DEBUG=0
 docker compose up -d --wait
 python manage.py check
 python manage.py migrate
-python manage.py shell -c "from django.db import connection; connection.ensure_connection(); print(connection.vendor); c=connection.cursor(); c.execute('SELECT current_database()'); print(c.fetchone()[0]); c.close()"
+python manage.py verify_ledger
 python manage.py test --verbosity 2
 python manage.py create_tenant "Example Org"
 ```
 
-Expected database output: `postgresql` and `wallet_db`. The 38-test suite
-must pass on Python 3.12 with PostgreSQL. Django's test runner creates a
-separate test database; the local database user must have permission to
-create it. `create_tenant` prints the new tenant's UUID for use in the
-`X-Tenant-ID` header.
+Expected output: `manage.py verify_ledger` prints
+`Ledger verification passed: 0 wallet(s), 0 ledger entries, ... no mismatches.`
+on a fresh database and exits 0; any drift is reported to stderr with a
+non-zero exit. The 150-test suite must pass on Python 3.12 with
+PostgreSQL 16. Django's test runner creates a separate test database;
+the local database user needs permission to create it.
+`create_tenant` prints the new tenant's UUID for the `X-Tenant-ID` header.
 
-Start the server using the virtual environment's Python with
-`manage.py runserver`. Stop the local database with `docker compose stop`.
-This preserves data. Do not delete the volume to solve a password mismatch
-without first checking whether it contains data you need.
+Start the server with `manage.py runserver` using the virtual
+environment's Python. Stop the database with `docker compose stop`.
 
 ### Dependencies
 
@@ -87,15 +91,20 @@ Django's built-in test runner avoids an additional test dependency.
 ## Tenant isolation
 
 Requests identify their tenant through the `X-Tenant-ID` header, resolved
-once per request by `TenantResolutionMiddleware` into `request.tenant`. Every
-wallet view scopes its queries to that tenant through
-`TenantScopedViewMixin`; future money services reuse the same boundary.
+once per request by `TenantResolutionMiddleware` into `request.tenant`.
+Every wallet view scopes its queries through `TenantScopedViewMixin`, and
+every money service receives the resolved tenant as an argument and
+fetches wallets, transactions, and entries strictly inside it - the same
+boundary for reads, writes, and history.
 
 - A missing, malformed, or unknown tenant identifier returns `401
   tenant_invalid`, all with the same message: the caller learns nothing
   about which tenants exist.
-- A wallet belonging to another tenant returns `404 not_found`, never `403`:
-  cross-tenant identifiers are indistinguishable from nonexistent ones.
+- A wallet, transaction, or entry belonging to another tenant returns
+  `404 not_found`, never `403`: cross-tenant identifiers are
+  indistinguishable from nonexistent ones. This covers wallet retrieval,
+  deposits, withdrawals, transfers (either side), reversals, freeze
+  operations, and history reads.
 - Request bodies can never override tenant ownership: the tenant is
   injected server-side from the resolved header, never deserialized from
   client input.
@@ -113,23 +122,36 @@ with real financial data.
   creation timestamp.
 - `Wallet` (table `wallets`): UUID primary key, `PROTECT` foreign key to
   `Tenant`, owner name, UK mobile number, integer-pence balance,
-  `active`/`frozen` status, creation timestamp.
+  `active`/`frozen` status, creation timestamp. New wallets start at 0
+  pence and `active`; both fields are non-editable, so clients can never
+  supply them.
+- `WalletTransaction` (table `wallet_transactions`): one row per money
+  operation (`deposit`, `withdrawal`, `transfer`, `deposit_reversal`),
+  `PROTECT` FK to its tenant, creation timestamp.
+- `LedgerEntry` (table `ledger_entries`): the immutable append-only
+  financial history. Each row belongs to one wallet and one transaction,
+  carries a **signed** integer-pence `amount` (debits negative), the
+  wallet's `balance_after` that entry, and, on reversals, a unique
+  `reversal_of` reference to the deposit entry being compensated.
+  Deposits, withdrawals, and reversals produce one entry; every
+  successful transfer produces exactly two linked entries
+  (`transfer_out` on the source, `transfer_in` on the destination).
+- `IdempotencyRecord` (table `idempotency_records`): one row per
+  processed money request: tenant, key, operation, request hash, and
+  the exact stored response (status + body) for replay.
 
-New wallets start with balance 0 and status `active`; both fields are
-non-editable at the model layer and absent from the creation serializer, so
-clients cannot supply them.
-
-Ledger and idempotency relationships are designed but deliberately not
-modeled in this milestone. The wallet-to-tenant `PROTECT` deletion policy
-anticipates an immutable ledger: a tenant that owns wallets (and future
-ledger entries) cannot be deleted out from under its financial history. No
-deletion endpoints are exposed.
+The wallet-to-tenant and entry-to-wallet `PROTECT` deletion policies
+anticipate an immutable ledger: referenced financial history cannot be
+deleted out from under itself, and no deletion endpoints exist. A
+PostgreSQL trigger additionally blocks `UPDATE` and `DELETE` on
+`ledger_entries` at the database itself.
 
 ## Money representation
 
-Balances are stored as **integer pence** (`BigIntegerField`), serialized as
-exact two-decimal GBP amount strings (`"12.34"`). Binary floating point is
-never used for stored money or arithmetic.
+Money is stored as **integer pence** (`BigIntegerField`), serialized as
+exact two-decimal GBP amount strings (`"12.34"`), and computed with
+integer arithmetic only. Binary floating point is never used for stored
+money or arithmetic.
 
 Why integer pence rather than `DecimalField`/`numeric`: money is a count of
 indivisible minor units; integers are exact under addition and subtraction
@@ -141,60 +163,131 @@ Postgres `numeric(12,2)` would also be exact, but adds serializer/type
 round-trips and client float-parse risk without removing a single failure
 mode that integers do not already cover.
 
+### Amount limits
+
+| Limit | Value | Applies to |
+| --- | --- | --- |
+| Minimum amount | GBP 1.00 | deposit, withdrawal, transfer |
+| Maximum single withdrawal | GBP 5,000.00 | withdrawal |
+| Maximum single operation | GBP 1,000,000.00 | deposit, transfer (overflow guard; the assessment sets no explicit cap) |
+| Maximum wallet balance | GBP 10^12 | any credit target (overflow guard) |
+
+The two guards keep every stored value far below the PostgreSQL
+`bigint` ceiling (about 9.2 × 10^18 pence), making integer overflow
+structurally unreachable even in the worst case of repeated
+maximum-size operations. Request amounts are GBP strings matching
+`[0-9]+(\.[0-9]{2})?` — signs, one/three-decimal forms, whitespace,
+exponents, and non-ASCII digits are rejected before any arithmetic.
+
 ## Database constraints
 
 - `wallet_unique_mobile_per_tenant` — composite UNIQUE on `(tenant, mobile)`:
   the same mobile may exist under different tenants, never twice in one
   tenant. The database arbitrates concurrent duplicate creations (the loser
-  is translated into `409 duplicate_mobile`), so the invariant holds even
-  under races that serializer checks cannot close.
-- `wallet_balance_nonnegative` — CHECK `balance >= 0`: solvency is protected
-  at storage, guarding future money operations against application bugs.
+  is translated into `409 duplicate_mobile` by matching this exact
+  constraint name, so no other violation can disguise itself as that error).
+- `wallet_balance_nonnegative` — CHECK `balance >= 0`: solvency protected at
+  storage.
 - `wallet_mobile_uk_format` — CHECK `mobile ~ '^07[0-9]{9}$'`: exactly 11
   ASCII digits starting `07`. The bracket-range `[0-9]` is ASCII-only in
-  PostgreSQL, so Unicode digits (e.g. Bengali numerals `০৭...`) cannot enter
-  through any code path that skips validation.
-- `wallet_status_domain` — CHECK `status IN ('active','frozen')`: only
-  valid wallet states can be stored.
-- FK `PROTECT`: tenant rows referenced by wallets cannot be deleted.
-- `wallets_tenant_status` index on `(tenant, status)`: supports
-  tenant-scoped queries such as future "list active wallets".
-
-One nuance documented by tests: PostgreSQL `varchar` folds a trailing
-blank on storage, so `'07123456789 '` is stored as the clean 11-digit
-number and the CHECK sees valid data. Whitespace rejection is therefore
-enforced at the API layer (`trim_whitespace=False` + full regex match on
-the raw value), which rejects unexpected whitespace before it reaches the
-database.
+  PostgreSQL, so Unicode digits cannot enter through any code path.
+- `wallet_status_domain` — CHECK `status IN ('active','frozen')`.
+- `ledger_entry_amount_nonzero` — CHECK `amount <> 0`: no zero-pence
+  entries can exist.
+- `ledger_entry_balance_nonnegative` — CHECK `balance_after >= 0`: the
+  per-entry running balance can never go negative.
+- `ledger_entries_reversal_of_id_key` — UNIQUE on `reversal_of` (Postgres
+  UNIQUE ignores NULLs): at most one reversal per deposit entry, enforced
+  by the database even under concurrent attempts.
+- `idempotency_record_unique_tenant_key` — UNIQUE on `(tenant, key)`:
+  one request per key per tenant; concurrent duplicates serialize on this
+  index and the loser replays the stored response.
+- `wallets_ledgerentry_immutable_trigger` — a `BEFORE UPDATE OR DELETE`
+  trigger that raises an exception for any attempt to mutate a ledger
+  row. Application code only INSERTs; the trigger protects history from
+  every other code path (ORM queryset updates, admin actions, raw SQL).
+- FK `PROTECT` everywhere: tenants, wallets, transactions, and entries
+  cannot be deleted while financial history references them.
+- `ledger_entry_wallet_time` index on `(wallet, created_at, id)` serves
+  newest-first history pagination.
 
 ## API
 
-Wallet endpoints (send the `X-Tenant-ID` header on every request):
+All endpoints live under `/api/v1/` and require the `X-Tenant-ID` header.
+The four money-movement endpoints additionally require an
+`Idempotency-Key` header (any string up to 255 characters).
 
 ```bash
-curl -s http://127.0.0.1:8000/api/v1/wallets/ \
-  -H "Content-Type: application/json" \
-  -H "X-Tenant-ID: <tenant-uuid>" \
+TENANT="<tenant-uuid>"
+BASE="http://127.0.0.1:8000/api/v1"
+
+# Create and retrieve wallets (milestone 2)
+curl -s "$BASE/wallets/" -H "Content-Type: application/json" \
+  -H "X-Tenant-ID: $TENANT" \
   -d '{"owner_name": "Alice", "mobile": "07123456789"}'
+
+curl -s "$BASE/wallets/<wallet_uuid>/" -H "X-Tenant-ID: $TENANT"
+
+# Deposit GBP 10.00
+curl -s -X POST "$BASE/wallets/<wallet_uuid>/deposits/" \
+  -H "Content-Type: application/json" -H "X-Tenant-ID: $TENANT" \
+  -H "Idempotency-Key: order-17" -d '{"amount": "10.00"}'
+
+# Withdraw GBP 10.00 (single withdrawal limit GBP 5,000.00)
+curl -s -X POST "$BASE/wallets/<wallet_uuid>/withdrawals/" \
+  -H "Content-Type: application/json" -H "X-Tenant-ID: $TENANT" \
+  -H "Idempotency-Key: order-18" -d '{"amount": "10.00"}'
+
+# Transfer GBP 10.00 between two wallets of the same tenant
+curl -s -X POST "$BASE/transfers/" \
+  -H "Content-Type: application/json" -H "X-Tenant-ID: $TENANT" \
+  -H "Idempotency-Key: order-19" \
+  -d '{"source_wallet_id": "<uuid>", "destination_wallet_id": "<uuid>", "amount": "10.00"}'
+
+# Reverse a deposit with a compensating entry
+curl -s -X POST "$BASE/wallets/<wallet_uuid>/reversals/" \
+  -H "Content-Type: application/json" -H "X-Tenant-ID: $TENANT" \
+  -H "Idempotency-Key: order-20" -d '{"transaction_id": "<deposit-transaction-uuid>"}'
+
+# Freeze / unfreeze (no Idempotency-Key: state transitions, not money)
+curl -s -X POST "$BASE/wallets/<wallet_uuid>/freeze/" -H "X-Tenant-ID: $TENANT"
+curl -s -X POST "$BASE/wallets/<wallet_uuid>/unfreeze/" -H "X-Tenant-ID: $TENANT"
+
+# Transaction history: 20 entries per page, newest first, cursor-based
+curl -s "$BASE/wallets/<wallet_uuid>/transactions/" -H "X-Tenant-ID: $TENANT"
+curl -s "$BASE/wallets/<wallet_uuid>/transactions/?cursor=<next_cursor>" \
+  -H "X-Tenant-ID: $TENANT"
 ```
 
-Create wallet — `POST /api/v1/wallets/` → `201 Created`:
+### Response shapes
+
+Deposit/withdrawal `201`:
 
 ```json
 {
-  "id": "3f2504e0-4f89-11d3-9a0c-309c3976ce1c",
-  "owner_name": "Alice",
-  "mobile": "07123456789",
-  "balance": "0.00",
-  "status": "active",
-  "created_at": "2026-12-10T12:00:00.000000Z"
+  "id": "9d0c0e5e-...",
+  "type": "deposit",
+  "amount": "10.00",
+  "wallet_id": "3f2504e0-...",
+  "wallet_balance": "10.00",
+  "status": "completed",
+  "created_at": "2026-12-10T12:00:00.000000+00:00"
 }
 ```
 
-Retrieve wallet — `GET /api/v1/wallets/<wallet_uuid>/` → `200 OK` with the
-same body. Valid mobile numbers are exactly 11 ASCII digits starting with
-`07`. No update, delete, deposit, withdrawal, or transfer endpoints exist in
-this milestone.
+Transfer `201` additionally carries `source_wallet_id`,
+`destination_wallet_id`, `source_balance`, and `destination_balance`.
+Reversal `201` carries `reverses_transaction_id`. `status` is always
+`"completed"`: operations are synchronous and final, there are no
+pending states. History entries carry signed ledger truth — a
+`transfer_out` of GBP 10.00 shows `"amount": "-10.00"` — plus
+`balance_after`, `transaction_id`, and `reverses_entry_id` (null except
+on reversals). A history page is
+`{"results": [...], "next_cursor": "<token>|null"}`.
+
+An idempotent retry (same key, same payload) returns the **byte-identical**
+original response and moves no money. Freeze/unfreeze return the wallet
+body from `GET /wallets/<uuid>/`.
 
 ### Error contract
 
@@ -203,44 +296,129 @@ Every error uses one shape:
 ```json
 {
   "error": {
-    "code": "tenant_invalid",
-    "message": "A valid tenant ID is required."
+    "code": "insufficient_funds",
+    "message": "Insufficient funds."
   }
 }
 ```
 
 | HTTP | Code | When |
 | --- | --- | --- |
-| 400 | `validation_failed` | Invalid owner name or mobile (details object included) |
+| 400 | `validation_failed` | Malformed request body shape (with a `details` object) |
 | 400 | `parse_error` | Malformed JSON body |
+| 400 | `invalid_amount` | Amount is not a GBP string like `"10.00"` (numbers, signs, one/three decimals, whitespace, non-ASCII digits) |
+| 400 | `amount_below_minimum` | Amount under GBP 1.00 |
+| 400 | `withdrawal_limit_exceeded` | Single withdrawal above GBP 5,000.00 |
+| 400 | `amount_too_large` | Single operation above GBP 1,000,000.00 |
+| 400 | `wallet_balance_limit_exceeded` | A credit would push the balance above the overflow guard |
+| 400 | `insufficient_funds` | Withdrawal, transfer, or reversal exceeds the wallet's balance |
+| 400 | `wallet_frozen` | Frozen wallet tries to send funds or reverse a deposit |
+| 400 | `self_transfer_not_allowed` | Transfer source equals destination |
+| 400 | `invalid_reversal_target` | Reversal of a non-deposit, or of a deposit held by another wallet |
+| 400 | `idempotency_key_required` | Money request without an Idempotency-Key header |
+| 400 | `idempotency_key_invalid` | Idempotency-Key longer than 255 characters |
+| 400 | `idempotency_key_conflict` | Key reused with a different payload or operation |
+| 400 | `invalid_cursor` | History cursor is malformed or tampered |
 | 401 | `tenant_invalid` | Missing, malformed, or unknown `X-Tenant-ID` |
-| 404 | `not_found` | Nonexistent wallet, or wallet of another tenant |
+| 404 | `not_found` | Nonexistent/cross-tenant wallet or transaction, or unrouted path |
 | 405 | `method_not_allowed` | HTTP method not allowed on the route |
 | 409 | `duplicate_mobile` | Mobile already has a wallet in this tenant |
+| 409 | `transaction_already_reversed` | The deposit has already been reversed |
 | 500 | `server_error` | Unhandled server error (no internals leaked) |
 
-The exception handler centralizes formatting; stack traces, SQL, and
+The DRF exception handler centralizes formatting; Django-level
+`handler404`/`handler405`/`handler500` cover routing failures so even
+unmatched paths return the JSON contract. Stack traces, SQL, and
 database error text are never exposed.
+
+## Transaction and locking design
+
+Every money operation runs inside one `transaction.atomic()` block:
+
+1. Claim the `IdempotencyRecord` (INSERT) — the unique `(tenant, key)`
+   index is the serialization point for duplicate keys.
+2. `select_for_update()` every affected wallet **ordered by primary
+   key**, so two concurrent transfers touching the same wallet pair lock
+   rows in the same order and queue instead of deadlocking.
+3. Re-validate status and balance **under those locks** (the assessment
+   requirement: validation happens after acquiring locks, so no
+   decision is made on stale reads).
+4. Append the ledger entries and update the balances.
+5. Store the exact response on the idempotency record; commit.
+
+Because the claim, the ledger append, and the balance updates share one
+transaction, any failure — validation, injected error, or crash — rolls
+everything back: no partial money movement, and a failed request never
+consumes its idempotency key. Concurrent duplicates of the same key
+serialize on the unique index: the loser's INSERT blocks until the
+winner commits, then fails with a constraint violation, and the service
+replays the winner's stored response without moving money again. The
+same pattern translates the reversal uniqueness violation into a clean
+`409 transaction_already_reversed`.
+
+`manage.py verify_ledger` recomputes every wallet's balance from its
+ledger entries, checks each entry's `balance_after` against the running
+total, verifies every transfer has exactly two netting entries, and that
+every reversal mirrors its deposit. It reports every mismatch and exits
+non-zero on drift; it never repairs data.
 
 ## Assumptions
 
-- Use PostgreSQL 16 for local development; all money-operation tests must use
-  PostgreSQL, not SQLite.
-- Use a single Django application, with a `config` project and `wallets` app.
-- Keep the API version prefix at `/api/v1/`.
-- Read database credentials and the Django secret key from the environment.
-  The bundled Compose configuration is for local development only.
-- Follow GBP, a minimum amount of GBP 1 and a single withdrawal limit of
-  GBP 5,000 pending any direct clarification from the assessment owner.
-- Wallet mobile numbers are UK-only: 11 ASCII digits starting with `07`.
-- The same mobile number may be registered under different tenants, but not
-  twice within one tenant.
-- Money is stored as integer pence (GBP minor units) and serialized as
-  two-decimal strings; no currency field per the visible requirements.
-- No login, JWT, API key, session authentication, frontend, or background
-  jobs.
-- Tenants are created by operators through the management command; there is
-  no tenant registration API.
+- PostgreSQL 16 only, locally managed or via the bundled Compose file;
+  all money-operation tests run against PostgreSQL, never SQLite.
+- One Django application (`config` project, `wallets` app), API prefix
+  `/api/v1/`; no update/delete endpoints for wallets, transactions, or
+  ledger entries exist by design.
+- Database credentials and the Django secret key come from the
+  environment; the bundled Compose configuration is local development
+  only.
+- GBP only; no currency column per the visible requirements. Amounts
+  cross the API as GBP strings (`"10.00"`, `"10"`) and are parsed to
+  integer pence — JSON numbers are rejected because a float is never an
+  acceptable money form.
+- Minimum amount GBP 1.00 for every operation; maximum single
+  withdrawal GBP 5,000.00 (both per the visible assessment).
+  Deposits and transfers get a GBP 1,000,000.00 single-operation guard
+  and wallets a GBP 10^12 balance guard purely to make integer overflow
+  structurally impossible; both are documented here, not stated by the
+  assessment.
+- **Idempotency semantics:** the `Idempotency-Key` header is required
+  for deposit, withdrawal, transfer, and reversal. Keys are scoped per
+  tenant, so two tenants may use the same key independently. A key
+  reused with a different payload or operation returns `400
+  idempotency_key_conflict` (never a replay). Unsuccessful operations
+  do not persist their claim, so the same key may be retried safely
+  after a failure. Successful responses are stored and replayed
+  byte-identically. Keys are retained for the database lifetime (no TTL
+  in this scope). Freeze/unfreeze and history reads need no key: they
+  are state transitions and reads, not money movements.
+- **Frozen wallets cannot send; they can receive.** Withdrawals,
+  outgoing transfers, and reversals from a frozen wallet return `400
+  wallet_frozen`; deposits and incoming transfers to a frozen wallet
+  succeed. Design decision: a reversal is an outflow, so freezing also
+  blocks reversals — a wallet owner must not be able to dodge a
+  correction by freezing, and "no outflows" stays a single invariant.
+- **Reversals:** only deposits, in full, through a new compensating
+  entry; the original entry is never mutated (partial reversals,
+  withdrawal reversals, and transfer reversals are out of scope).
+  Reversing a spent deposit fails with `insufficient_funds` if the
+  remaining balance is lower than the deposit — balances never go
+  negative. Duplicate reversals (sequential or concurrent) fail with
+  `409 transaction_already_reversed`; the database UNIQUE on
+  `reversal_of` guarantees this even if an application check were
+  bypassed.
+- **History:** 20 ledger entries per page, newest first, cursor-based;
+  ordering is stable because the unique entry id deterministically
+  breaks `created_at` ties. Cursors are opaque base64 positions, not
+  signed tokens; a tampered cursor yields `400 invalid_cursor` and
+  cannot read another wallet's rows because the wallet scope is applied
+  before the cursor filter.
+- Wallet mobile numbers are UK-only: 11 ASCII digits starting with `07`;
+  the same mobile may exist across tenants, never twice in one tenant.
+- No login, JWT, API key, session authentication, frontend, Swagger UI,
+  multi-currency, background jobs, or extra dependencies.
+- Tenants are created by operators through `manage.py create_tenant`;
+  there is no tenant registration API.
 
 ## AI usage
 
@@ -249,10 +427,17 @@ research, scaffold, setup documentation, and static review; the scaffold
 was then verified at runtime by the candidate.
 
 Milestone 2: an AI agent (Claude) implemented the models, constraints,
-tenant middleware, error contract, serializers, views, management command,
-tests, and this README, at the candidate's direction. Verification of every
-commit (migrations, checks, the 38-test suite) ran locally on Python 3.12
-with a real PostgreSQL 16 instance.
+tenant middleware, error contract, serializers, views, management
+command, tests, and this README, at the candidate's direction.
+Verification of every commit ran locally on Python 3.12 with a real
+PostgreSQL 16 instance.
+
+Milestone 3: an AI agent (Z.ai GLM) implemented the ledger and
+idempotency models, the transactional money services, the money and
+history endpoints, the routing error handlers, the `verify_ledger`
+command, the concurrency tests, and this README, at the candidate's
+direction. Every commit was verified locally (checks, migration drift,
+and the full PostgreSQL test suite) before pushing, and CI ran per push.
 
 Genuine AI mistakes caught and fixed during milestone-2 development:
 
@@ -262,10 +447,31 @@ Genuine AI mistakes caught and fixed during milestone-2 development:
 - The middleware's error helper returned DRF's lazy `Response`; plain
   Django middleware reading `response.content` on the way out raised
   `ContentNotRenderedError`. Fixed to `JsonResponse`.
-- The wallet serializer relied on DRF's default `trim_whitespace=True`, so
-  `"07123456789 "` (trailing space) passed validation; whitespace had to be
-  rejected as sent, not silently repaired. Fixed with
+- The wallet serializer relied on DRF's default `trim_whitespace=True`,
+  so `"07123456789 "` (trailing space) passed validation; whitespace
+  had to be rejected as sent, not silently repaired. Fixed with
   `trim_whitespace=False`.
+
+Genuine AI mistakes caught and fixed during milestone-3 development:
+
+- The amount regex used Python's `\d`, which matches **any Unicode
+  decimal digit**: `"১০.০০"` (Bengali digits) parsed as a valid amount
+  because `int()` accepts Unicode digits too. The service's own test
+  caught it; the pattern now uses explicit ASCII `[0-9]` ranges, the
+  same approach as the mobile validation.
+- Assigning the closure-captured `wallet_id` parameter inside the
+  deposit/withdrawal/reversal `action()` functions made it a local
+  variable and raised `UnboundLocalError` on every call. Fixed by
+  normalizing into a distinct local name.
+- The money serializers used DRF's `CharField`, which silently coerces
+  JSON numbers to strings (`10.5` → `"10.5"`, `10` → `"10"`), blurring
+  the "amounts must be strings" contract. Fixed with `StrictAmountField`,
+  which rejects non-string input at the serializer boundary.
+- Early service test scenarios tried to reverse partially spent
+  deposits and misread reversal precondition failures as bugs; the
+  rejections were the documented spent-deposit rule working correctly,
+  and the tests were corrected (this mistake was in the AI-authored
+  tests, not the service).
 
 The candidate must independently author the required edge-case test
 (`test_my_edge_case`) and its explanatory comment; it is intentionally
@@ -273,21 +479,32 @@ absent from this repository.
 
 ## Known gaps
 
-- Money movement (deposits, withdrawals, transfers), the immutable ledger,
-  idempotency keys, and their tests are not implemented; only the
-  relationships were designed (FK `PROTECT`, balance CHECK).
-- The required independently written candidate edge-case test is not
-  included.
-- The tenant header is an assessment-specific identity mechanism, not
-  production authentication. Do not deploy this service publicly with real
-  financial data.
-- Wallet status transitions (active ↔ frozen) have no endpoint yet.
-- No endpoint to list a tenant's wallets (the index exists for it).
-- Rate limiting, observability, and structured logging are not present.
+- The required independently written candidate edge-case test
+  (`test_my_edge_case`) is not included yet.
+- The `X-Tenant-ID` header is an assessment-specific identity mechanism,
+  not production authentication. Do not deploy this service publicly
+  with real financial data.
+- Idempotency records are retained forever (no TTL/expiry), and the
+  history cursor is not a signed token.
+- Reversals support full-amount deposit reversals only; partial
+  reversals, withdrawal, and transfer reversals are out of scope.
+- No endpoint lists a tenant's wallets; no wallet update endpoint.
+- `verify_ledger` reports but never repairs drift; there is no
+  alerting, structured logging, metrics, or rate limiting.
+- Concurrency tests use real threads and real row locks but a single
+  process; they do not exercise multi-process deployments or
+  connection-pooling behavior.
+- No load testing, API versioning strategy beyond the `/v1/` prefix,
+  or OpenAPI schema.
 
 ## Next steps
 
-Implement the immutable ledger and idempotency models, then money-movement
-endpoints (deposit, withdraw, transfer) as transactional operations with
-database-enforced invariants, reusing the same tenant-scoped boundary.
-Preserve each genuine development commit.
+Before production: replace the tenant header with real per-requester
+authentication (OIDC/mTLS), move tenant isolation into PostgreSQL row
+level security, add rate limiting and structured audit logging, put an
+alert on scheduled `verify_ledger` runs, and load-test the money paths.
+
+Product-wise: partial reversals and reversal of withdrawals/transfers,
+statements/exports, wallet listing and admin tooling, idempotency-key
+TTL policy, and an event outbox publishing committed transactions for
+downstream consumers (notifications, analytics).
