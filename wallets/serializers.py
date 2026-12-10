@@ -31,6 +31,10 @@ class WalletSerializer(serializers.ModelSerializer):
     # Balance is returned as an exact two-decimal GBP amount string,
     # never a float, so clients cannot parse it as binary floating point.
     balance = serializers.SerializerMethodField()
+    # DRF CharFields trim surrounding whitespace before validation by
+    # default; mobile numbers must be judged as-sent, so trailing-space
+    # input is rejected rather than silently repaired.
+    mobile = serializers.CharField(trim_whitespace=False)
 
     class Meta:
         model = Wallet
@@ -47,11 +51,11 @@ class WalletSerializer(serializers.ModelSerializer):
         return name
 
     def validate_mobile(self, value: str) -> str:
-        # ASCII-only full match; strip first so unexpected whitespace
-        # around the number is rejected rather than silently fixed.
-        stripped = value.strip()
-        if not re.fullmatch(UK_MOBILE_PATTERN, stripped):
+        # ASCII-only full match on the raw value: any unexpected
+        # whitespace (or other characters) is rejected, not stripped and
+        # silently repaired. Mobile numbers are canonical data.
+        if not re.fullmatch(UK_MOBILE_PATTERN, value):
             raise serializers.ValidationError(
                 "Mobile must be 11 digits starting with 07."
             )
-        return stripped
+        return value
