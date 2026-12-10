@@ -215,3 +215,62 @@ class LedgerEntry(models.Model):
 
     def __str__(self):
         return f"{self.type} {self.amount} pence on wallet {self.wallet_id}"
+
+
+class IdempotencyRecord(models.Model):
+    """Stored outcome of one money operation processed for a tenant.
+
+    The Idempotency-Key request header scopes retry safety: within a
+    tenant, a key can be claimed by exactly one request because of the
+    composite UNIQUE constraint on (tenant, key). Concurrent duplicates
+    serialize on that index in the database - the loser's insert blocks
+    until the winner commits, then fails and replays the stored response.
+
+    Only successful operations persist a record (together with their
+    exact response); failures roll the record back, so a key is never
+    consumed by an unsuccessful operation and the caller may safely
+    retry with the same key. Records are retained for the lifetime of
+    the database in this assessment scope.
+    """
+
+    class Operation(models.TextChoices):
+        DEPOSIT = "deposit", "Deposit"
+        WITHDRAWAL = "withdrawal", "Withdrawal"
+        TRANSFER = "transfer", "Transfer"
+        REVERSAL = "reversal", "Deposit reversal"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(
+        Tenant,
+        on_delete=models.PROTECT,
+        related_name="idempotency_records",
+        editable=False,
+    )
+    key = models.CharField(max_length=255)
+    operation = models.CharField(
+        max_length=20,
+        choices=Operation.choices,
+        editable=False,
+    )
+    # SHA-256 hex digest of the operation and canonical request body;
+    # a key reused with a different payload is rejected, not replayed.
+    request_hash = models.CharField(max_length=64, editable=False)
+    response_status = models.PositiveSmallIntegerField(null=True, editable=False)
+    # Exact serialized JSON response body for byte-identical replay.
+    response_body = models.TextField(null=True, editable=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "idempotency_records"
+        verbose_name = "idempotency record"
+        verbose_name_plural = "idempotency records"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "key"],
+                name="idempotency_record_unique_tenant_key",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.operation} idempotency key {self.key} [{self.tenant.name}]"
