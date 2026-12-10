@@ -10,4 +10,34 @@ urlpatterns = [
         views.WalletDetailView.as_view(),
         name="wallet-detail",
     ),
+    path(
+        "wallets/<uuid:wallet_uuid>/deposits/",
+        views.WalletDepositView.as_view(),
+        name="wallet-deposit",
+    ),
+    path(
+        "wallets/<uuid:wallet_uuid>/withdrawals/",
+        views.WalletWithdrawalView.as_view(),
+        name="wallet-withdrawal",
+    ),
+    path(
+        "wallets/<uuid:wallet_uuid>/reversals/",
+        views.WalletReversalView.as_view(),
+        name="wallet-reversal",
+    ),
+    path(
+        "wallets/<uuid:wallet_uuid>/freeze/",
+        views.WalletFreezeView.as_view(),
+        name="wallet-freeze",
+    ),
+    path(
+        "wallets/<uuid:wallet_uuid>/unfreeze/",
+        views.WalletUnfreezeView.as_view(),
+        name="wallet-unfreeze",
+    ),
+    path(
+        "transfers/",
+        views.TransferCreateView.as_view(),
+        name="transfer-create",
+    ),
 ]

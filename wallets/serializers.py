@@ -5,6 +5,10 @@ Tenant ownership, initial balance, and status are server-controlled:
 tenant comes from request.tenant, and balance/status are non-editable
 model fields defaulting to 0 pence and active, so a client body can
 never supply them.
+
+The money request serializers below validate only request shape (string
+amounts, UUID identifiers). Format and limit rules run in the money
+service, where each violation maps to its own documented error code.
 """
 import re
 
@@ -59,3 +63,43 @@ class WalletSerializer(serializers.ModelSerializer):
                 "Mobile must be 11 digits starting with 07."
             )
         return value
+
+
+class StrictAmountField(serializers.CharField):
+    """Amounts must arrive as JSON strings, never numbers.
+
+    DRF's CharField coerces numeric input to strings (10.5 -> "10.5",
+    10 -> "10"). For money that leniency would blur the input contract:
+    a JSON float is never an acceptable amount form, so non-string
+    input is rejected here and never reaches the money service.
+    """
+
+    def to_internal_value(self, data):
+        if not isinstance(data, str):
+            self.fail("invalid")
+        return super().to_internal_value(data)
+
+
+class MoneyAmountSerializer(serializers.Serializer):
+    """Request body for deposit and withdrawal endpoints.
+
+    The amount must be a GBP amount string; format and limit checks run
+    in the money service so each violation maps to its own documented
+    error code instead of a generic field error.
+    """
+
+    amount = StrictAmountField(trim_whitespace=False)
+
+
+class TransferSerializer(serializers.Serializer):
+    """Request body for the transfer endpoint."""
+
+    source_wallet_id = serializers.UUIDField()
+    destination_wallet_id = serializers.UUIDField()
+    amount = StrictAmountField(trim_whitespace=False)
+
+
+class ReversalSerializer(serializers.Serializer):
+    """Request body for the deposit reversal endpoint."""
+
+    transaction_id = serializers.UUIDField()
