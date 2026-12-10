@@ -26,6 +26,8 @@ INSTALLED_APPS = ["rest_framework", "wallets.apps.WalletsConfig"]
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "django.middleware.common.CommonMiddleware",
+    # Tenant resolution must run before any wallet view executes.
+    "wallets.tenancy.TenantResolutionMiddleware",
 ]
 ROOT_URLCONF = "config.urls"
 WSGI_APPLICATION = "config.wsgi.application"
@@ -44,13 +46,14 @@ DATABASES = {
 }
 
 # The assessment uses tenant headers, not login/session/token authentication.
-# No wallet routes exist yet. Tenant enforcement must precede any wallet route.
+# Tenant resolution middleware runs before any wallet view executes.
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [],
     "UNAUTHENTICATED_USER": None,
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.AllowAny"],
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
     "DEFAULT_PARSER_CLASSES": ["rest_framework.parsers.JSONParser"],
+    "EXCEPTION_HANDLER": "wallets.api.wallet_api_exception_handler",
 }
 
 LANGUAGE_CODE = "en-gb"
